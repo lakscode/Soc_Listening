@@ -212,9 +212,9 @@ async function onSession(session) {
 }
 
 // ------------------------------------------------------------------ tabs
-$(".tab").forEach((b) => b.addEventListener("click", () => {
-  $(".tab").forEach((t) => t.classList.toggle("active", t === b));
-  $(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${b.dataset.view}`));
+$$(".tab").forEach((b) => b.addEventListener("click", () => {
+  $$(".tab").forEach((t) => t.classList.toggle("active", t === b));
+  $$(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${b.dataset.view}`));
   const loaders = { dashboard: refreshDashboard, keywords: loadKeywords, sources: loadSources, logs: () => loadLogs(false), settings: loadSettings };
   guard(loaders[b.dataset.view], `load the ${b.textContent} tab`)();
 }));
