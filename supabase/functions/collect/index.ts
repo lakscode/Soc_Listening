@@ -1,5 +1,5 @@
 // Edge Function "collect".
-//   POST {action: "run", keyword_id?}  start a collection run (signed-in member, or pg_cron with x-cron-secret)
+//   POST {action: "run", keyword_id?, watchlist_id?}  start a collection run (signed-in member, or pg_cron with x-cron-secret)
 //   POST {action: "sources"}           channel catalogue with "configured" flags (signed-in member)
 // Deployed with --no-verify-jwt because pg_cron authenticates with a shared secret instead of a JWT;
 // user requests are verified below.
@@ -57,7 +57,13 @@ function supabaseStore(db: SupabaseClient): Store {
     return r.data;
   };
   return {
-    async keywords(keywordId) {
+    async keywords(keywordId, watchlistId) {
+      if (watchlistId) {
+        const rows = must(await db.from("keywords").select("id, term, exclude, watchlist_companies!inner(watchlist_id)")
+          .eq("enabled", true).eq("watchlist_companies.watchlist_id", watchlistId)) as
+          Array<{ id: number; term: string; exclude: string }>;
+        return rows.map(({ id, term, exclude }) => ({ id, term, exclude }));
+      }
       let q = db.from("keywords").select("id, term, exclude").eq("enabled", true);
       if (keywordId) q = q.eq("id", keywordId);
       return must(await q);
@@ -195,8 +201,17 @@ async function handle(req: Request): Promise<Response> {
   for (const r of stale ?? []) log.warn("run", "Run marked interrupted: it never finished (time limit reached?)", { interrupted_run: r.id });
 
   const keywordId = Number.isInteger(body.keyword_id) ? body.keyword_id : null;
+  const watchlistId = !isCron && Number.isInteger(body.watchlist_id) ? body.watchlist_id : null;
+  let watchlistName = "";
+  if (watchlistId) {
+    const { data: wl } = await db.from("watchlists").select("name").eq("id", watchlistId).maybeSingle();
+    if (!wl) return json({ error: "That watchlist no longer exists. Reload the page." }, 404);
+    watchlistName = wl.name;
+    const companies = await supabaseStore(db).keywords(null, watchlistId);
+    if (!companies.length) return json({ error: `"${wl.name}" has no active companies to collect.` }, 400);
+  }
   const { data: run, error } = await db.from("runs")
-    .insert({ trigger: isCron ? "cron" : "manual", keyword_id: keywordId })
+    .insert({ trigger: isCron ? "cron" : "manual", keyword_id: keywordId, watchlist_id: watchlistId })
     .select("id").single();
   if (error) {
     await log.flush();
@@ -205,9 +220,11 @@ async function handle(req: Request): Promise<Response> {
     throw new Error(`Could not start a run: ${error.message}`);
   }
 
-  log.withRun(run.id).info("run", `Run requested (${isCron ? "schedule" : `manual, by ${userEmail}`})`, { keyword_id: keywordId });
+  log.withRun(run.id).info("run", `Run requested (${isCron ? "schedule" : `manual, by ${userEmail}`})${watchlistName ? ` for watchlist "${watchlistName}"` : ""}`, {
+    keyword_id: keywordId, watchlist_id: watchlistId,
+  });
   const ctx: Ctx = { fetch, env, userAgent: env.SOCLISTEN_USER_AGENT || "REstackForecaster/1.0 (keyword monitor)" };
-  EdgeRuntime.waitUntil(runCollection(supabaseStore(db), ctx, { runId: run.id, keywordId, budgetMs: BUDGET_MS, log }));
+  EdgeRuntime.waitUntil(runCollection(supabaseStore(db), ctx, { runId: run.id, keywordId, watchlistId, budgetMs: BUDGET_MS, log }));
   return json({ started: true, run_id: run.id }, 202);
 }
 

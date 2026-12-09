@@ -118,7 +118,7 @@ async function invoke(body) {
   const res = error.context;
   let payload = {};
   try { payload = await res.clone().json(); } catch { try { payload = { body: await res.text() }; } catch {} }
-  const hint = res?.status === 404 ? "The collect function isn't deployed yet: run npm run functions:deploy."
+  const hint = res?.status === 404 && !payload.error ? "The collect function isn't deployed yet: run npm run functions:deploy."
     : res?.status === 401 ? "Your session has expired. Sign in again."
     : payload.error ?? error.message;
   throw new AppError(hint, { function: "collect", action: body.action, status: res?.status, response: payload });
@@ -502,7 +502,26 @@ function fillFilterOptions() {
 
 // ------------------------------------------------------------------ watchlist
 // Companies are keywords of kind 'company'; watchlist_stats() returns per-company tracking figures.
-const watch = { days: 30, rows: [] };
+// Named lists live in watchlists / watchlist_companies; "all" shows every company.
+const watch = { days: 30, rows: [], lists: [], listId: localStorage.getItem("forecaster.watchlist") };
+const currentList = () => watch.lists.find((l) => String(l.id) === watch.listId) ?? null;
+const listName = (id) => watch.lists.find((l) => l.id === id)?.name ?? `list #${id}`;
+
+async function loadWatchlists() {
+  watch.lists = must(await sb.from("watchlists").select("id, name, description, watchlist_companies(count)").order("name"));
+  if (watch.listId !== "all" && !currentList()) watch.listId = watch.lists[0] ? String(watch.lists[0].id) : "all";
+  const sel = $("#wl-select");
+  sel.innerHTML = watch.lists.map((l) =>
+    `<option value="${l.id}">${esc(l.name)} (${fmt.format(l.watchlist_companies?.[0]?.count ?? 0)})</option>`).join("")
+    + `<option value="all">All companies</option>`;
+  sel.value = watch.listId;
+  const l = currentList();
+  $("#wl-desc").textContent = l ? l.description : "Every tracked company, whatever list it is on";
+  $("#wl-rename").disabled = $("#wl-delete").disabled = !l;
+  $("#wl-run").textContent = l ? "Run this watchlist" : "Run everything";
+  $("#wl-run").title = l ? `Collect mentions for the active companies on "${l.name}" only` : "Collect every keyword and company";
+  $("#w-add-target").textContent = l ? `to "${l.name}"` : "";
+}
 
 /** Keyword list behind the dashboard filter (topics and companies). */
 async function reloadKeywordList() {
@@ -511,7 +530,11 @@ async function reloadKeywordList() {
 }
 
 async function loadWatchlist() {
-  watch.rows = must(await sb.rpc("watchlist_stats", { p_days: watch.days })) ?? [];
+  await loadWatchlists();
+  const l = currentList();
+  watch.rows = must(await sb.rpc("watchlist_stats", { p_days: watch.days, p_watchlist_id: l ? l.id : null })) ?? [];
+  $("#w-companies").innerHTML = state.keywords.filter((k) => k.kind === "company")
+    .map((k) => `<option value="${esc(k.term)}">`).join("");
   const uniq = (key) => [...new Set(watch.rows.map((r) => r[key]).filter(Boolean))].sort();
   for (const [sel, key, all] of [["#w-category", "category", "All categories"], ["#w-region", "region", "All regions"]]) {
     const el = $(sel), v = el.value;
@@ -578,9 +601,11 @@ function renderWatchlist() {
   const top = rows.reduce((a, r) => (r.mentions > (a?.mentions ?? 0) ? r : a), null);
   $("#w-t-top").textContent = top ? `${top.term} (${fmt.format(top.mentions)})` : "–";
   $("#w-count").textContent = `(${rows.length} of ${watch.rows.length})`;
+  const l = currentList();
+  const lists = (r) => (l ? "" : `<span class="muted small">${r.lists?.length ? esc(r.lists.map(listName).join(", ")) : "On no list"}</span>`);
   $("#w-list").innerHTML = rows.map((r) => `
     <tr data-id="${r.id}" class="${r.enabled ? "" : "off"}">
-      <td class="co"><b>${esc(r.term)}</b><span class="muted small">${esc([r.ticker, r.region].filter(Boolean).join(" · "))}</span></td>
+      <td class="co"><b>${esc(r.term)}</b><span class="muted small">${esc([r.ticker, r.region].filter(Boolean).join(" · "))}</span>${lists(r)}</td>
       <td>${esc(r.category)}</td>
       <td class="num"><b>${fmt.format(r.mentions)}</b><div class="delta" title="${fmt.format(r.previous)} in the previous ${watch.days} days">${trendText(r.mentions, r.previous)}</div></td>
       <td>${sparkline(r.daily)}</td>
@@ -589,8 +614,11 @@ function renderWatchlist() {
       <td>${r.top_source ? esc(sourceLabel(r.top_source)) : '<span class="muted">–</span>'}</td>
       <td>${r.last_mention_at ? `<span title="${esc(r.last_mention_at)}">${timeAgo(r.last_mention_at)}</span>` : '<span class="muted">Not yet</span>'}</td>
       <td><label class="switch" title="Include in collection runs"><input type="checkbox" class="w-on" ${r.enabled ? "checked" : ""}><span></span></label></td>
-      <td class="actions-cell"><button class="btn w-view">Mentions</button> <button class="btn w-run">Run</button> <button class="btn danger w-del">Remove</button></td>
-    </tr>`).join("") || `<tr><td colspan="10" class="empty">${watch.rows.length ? "No companies match these filters." : "No companies on the watchlist yet. Add one below."}</td></tr>`;
+      <td class="actions-cell"><button class="btn w-view">Mentions</button> <button class="btn w-run">Run</button> ${l
+        ? `<button class="btn danger w-del" title="Take it off this list; it stays tracked and on any other lists">Remove</button>`
+        : `<button class="btn danger w-del" title="Stop tracking it and delete its mentions">Delete</button>`}</td>
+    </tr>`).join("") || `<tr><td colspan="10" class="empty">${watch.rows.length ? "No companies match these filters."
+      : l ? "No companies on this list yet. Add one below." : "No companies tracked yet. Add one below."}</td></tr>`;
 }
 
 /** Open the dashboard filtered to a company (or searching for its name), over the watchlist's period. */
@@ -628,10 +656,17 @@ $("#w-list").addEventListener("click", guard(async (e) => {
   else if (e.target.classList.contains("w-deals")) openDashboard({ q: row.term });
   else if (e.target.classList.contains("w-run")) await startRun(row.id);
   else if (e.target.classList.contains("w-del")) {
-    if (!confirm(`Remove "${row.term}" from the watchlist and delete its mentions?`)) return;
-    must(await sb.from("keywords").delete().eq("id", row.id));
-    await Promise.all([loadWatchlist(), reloadKeywordList()]);
-    toast(`${row.term} removed`);
+    const l = currentList();
+    if (l) {
+      must(await sb.from("watchlist_companies").delete().eq("watchlist_id", l.id).eq("keyword_id", row.id));
+      await loadWatchlist();
+      toast(`${row.term} removed from "${l.name}"`);
+    } else {
+      if (!confirm(`Stop tracking "${row.term}"? It is removed from every list and its mentions are deleted.`)) return;
+      must(await sb.from("keywords").delete().eq("id", row.id));
+      await Promise.all([reloadKeywordList(), loadWatchlist()]);
+      toast(`${row.term} deleted`);
+    }
   }
 }, "update the company"));
 
@@ -640,24 +675,111 @@ $("#w-form").addEventListener("submit", guard(async (e) => {
   const f = new FormData(e.target);
   const term = f.get("term").trim();
   if (term.length < 2) throw new Error("Company name must be at least 2 characters");
-  const { error } = await sb.from("keywords").insert({
-    term, kind: "company", category: f.get("category").trim(), ticker: f.get("ticker").trim().toUpperCase(),
-    region: f.get("region"), exclude: f.get("exclude").trim(),
-  });
-  if (error?.code === "23505") throw new AppError(`"${term}" is already on the watchlist or the keyword list.`, error);
-  must({ data: null, error });
+  const l = currentList();
+  // An existing company is added to this list as it is; a new name becomes a new company.
+  const existing = state.keywords.find((k) => k.term.trim().toLowerCase() === term.toLowerCase());
+  let id;
+  if (existing) {
+    if (existing.kind !== "company") {
+      throw new AppError(`"${existing.term}" is already a topic keyword. Delete it on the Keywords tab first, or use a different name.`);
+    }
+    if (!l) throw new AppError(`"${existing.term}" is already tracked. Choose a list above to add it to that list.`);
+    id = existing.id;
+  } else {
+    const res = await sb.from("keywords").insert({
+      term, kind: "company", category: f.get("category").trim(), ticker: f.get("ticker").trim().toUpperCase(),
+      region: f.get("region"), exclude: f.get("exclude").trim(),
+    }).select("id").single();
+    if (res.error?.code === "23505") throw new AppError(`"${term}" is already tracked. Reload the page and try again.`, res.error);
+    id = must(res).id;
+  }
+  if (l) {
+    must(await sb.from("watchlist_companies")
+      .upsert({ watchlist_id: l.id, keyword_id: id }, { onConflict: "watchlist_id,keyword_id", ignoreDuplicates: true }));
+  }
   e.target.reset();
-  await Promise.all([loadWatchlist(), reloadKeywordList()]);
+  await reloadKeywordList();
+  await loadWatchlist();
   clearError();
-  toast(`${term} added. Press Run on its row to collect now.`);
+  toast(`${existing ? existing.term : term} added${l ? ` to "${l.name}"` : ""}. Press Run on its row to collect now.`);
 }, "add the company"));
 
 $("#w-export").addEventListener("click", () => {
   const cols = ["company", "ticker", "category", "region", "active", `mentions_${watch.days}d`, `previous_${watch.days}d`,
     "positive", "negative", "deal_news", "busiest_channel", "last_mention"];
-  downloadCsv("watchlist", cols, visibleWatch().map((r) => [r.term, r.ticker, r.category, r.region, r.enabled ? "yes" : "no",
+  const slug = (currentList()?.name ?? "all-companies").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  downloadCsv(`watchlist-${slug || "list"}`, cols, visibleWatch().map((r) => [r.term, r.ticker, r.category, r.region, r.enabled ? "yes" : "no",
     r.mentions, r.previous, r.positive, r.negative, r.deal_mentions, r.top_source ? sourceLabel(r.top_source) : "", r.last_mention_at ?? ""]));
 });
+
+// Choose, create, rename, delete and run named watchlists.
+$("#wl-select").addEventListener("change", guard(async (e) => {
+  watch.listId = e.target.value;
+  localStorage.setItem("forecaster.watchlist", watch.listId);
+  await loadWatchlist();
+}, "open the watchlist"));
+
+/** Name dialog for a new or renamed list. Resolves to {name, description, copy} or null if cancelled. */
+function listDialog({ title, name = "", description = "", allowCopy = false }) {
+  const dlg = $("#wl-dialog"), form = $("#wl-dialog-form");
+  const field = (n) => form.elements.namedItem(n);
+  $("#wl-dialog-title").textContent = title;
+  field("name").value = name;
+  field("description").value = description;
+  field("copy").checked = false;
+  $("#wl-copy-wrap").hidden = !allowCopy;
+  dlg.returnValue = "";
+  return new Promise((resolve) => {
+    dlg.addEventListener("close", () => resolve(dlg.returnValue === "save"
+      ? { name: field("name").value.trim(), description: field("description").value.trim(), copy: field("copy").checked }
+      : null), { once: true });
+    dlg.showModal();
+    field("name").focus();
+  });
+}
+const nameTaken = (res, name) => {
+  if (res.error?.code === "23505") throw new AppError(`There is already a watchlist called "${name}". Choose another name.`, res.error);
+  return must(res);
+};
+
+$("#wl-new").addEventListener("click", guard(async () => {
+  const v = await listDialog({ title: "New watchlist", allowCopy: watch.rows.length > 0 });
+  if (!v?.name) return;
+  const copyIds = v.copy ? visibleWatch().map((r) => r.id) : [];
+  const created = nameTaken(await sb.from("watchlists").insert({ name: v.name, description: v.description }).select("id").single(), v.name);
+  if (copyIds.length) {
+    must(await sb.from("watchlist_companies").insert(copyIds.map((keyword_id) => ({ watchlist_id: created.id, keyword_id }))));
+  }
+  watch.listId = String(created.id);
+  localStorage.setItem("forecaster.watchlist", watch.listId);
+  await loadWatchlist();
+  toast(`Watchlist "${v.name}" created${copyIds.length ? ` with ${copyIds.length} companies` : ". Add companies below"}.`);
+}, "create the watchlist"));
+
+$("#wl-rename").addEventListener("click", guard(async () => {
+  const l = currentList();
+  if (!l) return;
+  const v = await listDialog({ title: "Rename watchlist", name: l.name, description: l.description });
+  if (!v?.name) return;
+  nameTaken(await sb.from("watchlists").update({ name: v.name, description: v.description }).eq("id", l.id), v.name);
+  await loadWatchlist();
+  toast("Watchlist renamed");
+}, "rename the watchlist"));
+
+$("#wl-delete").addEventListener("click", guard(async () => {
+  const l = currentList();
+  if (!l || !confirm(`Delete the watchlist "${l.name}"?\n\nIts companies stay tracked, with their mentions, and stay on any other lists.`)) return;
+  must(await sb.from("watchlists").delete().eq("id", l.id));
+  watch.listId = null;
+  localStorage.removeItem("forecaster.watchlist");
+  await loadWatchlist();
+  toast(`Watchlist "${l.name}" deleted`);
+}, "delete the watchlist"));
+
+$("#wl-run").addEventListener("click", guard(async () => {
+  const l = currentList();
+  await startRun(null, l?.id);
+}, "start a collection run"));
 
 // ------------------------------------------------------------------ keywords
 async function loadKeywords() {
@@ -1111,7 +1233,7 @@ function renderRuns() {
   $("#run-list").innerHTML = state.runs.map((r) => {
     const details = Object.entries(r.summary || {}).map(([k, v]) =>
       `${esc(k === "_run" ? "Run" : sourceLabel(k))}: ${v.new} new${v.deferred ? ` <span class="muted" title="Didn't fit in this run's time budget; these go first next run">(${v.deferred} deferred)</span>` : ""}${v.errors.length ? ` <span class="pill err" title="${esc(v.errors.join("\n"))}">${esc(v.errors[0])}${v.errors.length > 1 ? ` +${v.errors.length - 1}` : ""}</span>` : ""}`).join(" · ");
-    return `<tr><td title="${esc(r.started_at)}">${new Date(r.started_at).toLocaleString()}</td><td>${esc(r.trigger)}</td>
+    return `<tr><td title="${esc(r.started_at)}">${new Date(r.started_at).toLocaleString()}</td><td>${esc(r.trigger)}${r.watchlist_id ? `<div class="muted small">${esc(listName(r.watchlist_id))}</div>` : ""}</td>
       <td><span class="pill ${cls[r.status] ?? ""}">${esc(r.status)}</span></td>
       <td class="num">${fmt.format(r.new_mentions)}</td><td class="errs">${details}</td>
       <td><button class="link" data-run-logs="${r.id}">Logs</button></td></tr>`;
@@ -1221,9 +1343,9 @@ function refreshActiveView() {
   else if (v === "logs") guard(() => loadLogs(false), "refresh logs")();
 }
 
-async function startRun(keywordId) {
-  await invoke({ action: "run", ...(keywordId ? { keyword_id: keywordId } : {}) });
-  toast("Collection started…");
+async function startRun(keywordId, watchlistId) {
+  await invoke({ action: "run", ...(keywordId ? { keyword_id: keywordId } : {}), ...(watchlistId ? { watchlist_id: watchlistId } : {}) });
+  toast(watchlistId ? `Collecting "${listName(watchlistId)}"…` : "Collection started…");
   await loadRuns();
 }
 $("#run-now").addEventListener("click", guard(() => startRun(), "start a collection run"));
@@ -1239,7 +1361,7 @@ async function boot() {
   state.keywords = keywords;
   state.settings = settings;
   fillFilterOptions();
-  await Promise.all([refreshDashboard(), loadRuns()]);
+  await Promise.all([refreshDashboard(), loadRuns(), guard(loadWatchlists, "load watchlists")()]);
   // Live run updates; the interval is a fallback in case the realtime socket drops.
   sb.channel("runs").on("postgres_changes", { event: "*", schema: "public", table: "runs" }, () => guard(loadRuns, "refresh run status")()).subscribe();
   sb.channel("logs").on("postgres_changes", { event: "INSERT", schema: "public", table: "logs" }, () => {

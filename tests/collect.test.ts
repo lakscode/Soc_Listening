@@ -294,3 +294,26 @@ test("daily schedule runs once per slot in the chosen timezone", async () => {
   assert.equal(nextRunAt(s, at("2026-12-09T03:31:00Z"), at("2026-12-09T05:00:00Z"))!.toISOString(), "2026-12-09T12:00:00.000Z");
   assert.equal(nextRunAt(s, at("2026-12-09T12:01:00Z"), at("2026-12-09T13:00:00Z"))!.toISOString(), "2026-12-10T03:30:00.000Z");
 });
+
+test("a watchlist run asks the store for that list's companies only", async () => {
+  const { store } = memoryStore(["hackernews"]);
+  const asked: Array<[number | null | undefined, number | null | undefined]> = [];
+  const lists: Record<number, Array<{ id: number; term: string; exclude: string }>> = {
+    7: [{ id: 21, term: "Zillow", exclude: "" }, { id: 22, term: "Redfin", exclude: "" }],
+  };
+  store.keywords = async (keywordId, watchlistId) => {
+    asked.push([keywordId, watchlistId]);
+    return watchlistId ? lists[watchlistId] ?? [] : [{ id: 1, term: "REstack", exclude: "" }];
+  };
+  const searched: string[] = [];
+  const ctx: Ctx = {
+    fetch: (async (input: string | URL | Request) => {
+      searched.push((new URL(String(input)).searchParams.get("query") ?? "").replace(/"/g, ""));
+      return new Response(JSON.stringify({ hits: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as typeof fetch,
+    env: {}, userAgent: "test",
+  };
+  await runCollection(store, ctx, { runId: 20, watchlistId: 7 });
+  assert.deepEqual(asked, [[undefined, 7]]);
+  assert.deepEqual(searched.sort(), ["Redfin", "Zillow"]);
+});

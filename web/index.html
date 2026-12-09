@@ -131,6 +131,20 @@
 
   <!-- ======================== WATCHLIST ======================== -->
   <section id="view-watchlist" class="view">
+    <div class="card wl-bar">
+      <div class="wl-pick">
+        <label for="wl-select" class="tile-label">Watchlist</label>
+        <select id="wl-select"></select>
+        <span id="wl-desc" class="muted small"></span>
+      </div>
+      <div class="actions">
+        <button class="btn primary" id="wl-run">Run this watchlist</button>
+        <button class="btn" id="wl-new">New watchlist</button>
+        <button class="btn" id="wl-rename">Rename</button>
+        <button class="btn danger" id="wl-delete">Delete</button>
+      </div>
+    </div>
+
     <div class="filters">
       <select id="w-category"><option value="">All categories</option></select>
       <select id="w-region"><option value="">All regions</option></select>
@@ -166,10 +180,11 @@
     </div>
 
     <div class="card">
-      <h3>Add a company</h3>
-      <p class="muted">Use the name as it appears in the news. If the name is also an everyday word, add exclusions (comma-separated) to drop unrelated stories.</p>
+      <h3>Add a company <span class="muted" id="w-add-target"></span></h3>
+      <p class="muted">Pick a company already tracked to add it to this list, or type a new name as it appears in the news. If the name is also an everyday word, add exclusions (comma-separated) to drop unrelated stories.</p>
       <form id="w-form" class="row-form">
-        <input name="term" placeholder="Company name" required minlength="2" maxlength="200">
+        <input name="term" placeholder="Company name" required minlength="2" maxlength="200" list="w-companies" autocomplete="off">
+        <datalist id="w-companies"></datalist>
         <input name="category" placeholder="Category (e.g. REIT)" maxlength="60" list="w-categories">
         <datalist id="w-categories"></datalist>
         <input name="ticker" placeholder="Ticker (optional)" maxlength="20" style="max-width:9rem">
@@ -313,6 +328,15 @@
 </div>
 
 <div id="tooltip" class="tooltip" hidden></div>
+<dialog id="wl-dialog">
+  <form method="dialog" id="wl-dialog-form" class="stack">
+    <h3 id="wl-dialog-title">New watchlist</h3>
+    <label>Name <input name="name" required maxlength="80" autocomplete="off"></label>
+    <label>Description (optional) <input name="description" maxlength="300" autocomplete="off"></label>
+    <label class="check" id="wl-copy-wrap"><input type="checkbox" name="copy"> Start with the companies shown on the current list</label>
+    <div class="actions"><button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="save">Save</button></div>
+  </form>
+</dialog>
 <dialog id="table-dialog"><form method="dialog"><div id="table-body"></div><button class="btn">Close</button></form></dialog>
 <div id="toast" class="toast" hidden></div>
 <script type="module" src="app.js"></script>

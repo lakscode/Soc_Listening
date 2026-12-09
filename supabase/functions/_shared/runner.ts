@@ -32,7 +32,8 @@ export interface MentionRow {
 }
 
 export interface Store {
-  keywords(keywordId?: number | null): Promise<Keyword[]>;
+  /** Enabled keywords: all of them, one keyword, or the companies on one watchlist. */
+  keywords(keywordId?: number | null, watchlistId?: number | null): Promise<Keyword[]>;
   enabledSources(): Promise<Set<string>>;
   feeds(): Promise<Feed[]>;
   /** Insert, ignoring (keyword_id, dedupe_key) duplicates. Returns only the rows that were new. */
@@ -100,6 +101,7 @@ async function pool(tasks: Array<() => Promise<void>>, limit: number, deadline: 
 export interface RunOptions {
   runId: number;
   keywordId?: number | null;
+  watchlistId?: number | null;
   budgetMs?: number;
   concurrency?: number;
   log?: Logger;
@@ -119,7 +121,7 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
   let status = "ok";
 
   try {
-    const [keywords, enabled] = await Promise.all([store.keywords(opts.keywordId), store.enabledSources()]);
+    const [keywords, enabled] = await Promise.all([store.keywords(opts.keywordId, opts.watchlistId), store.enabledSources()]);
     keywords.forEach((k) => keywordTerms.set(k.id, k.term));
     const active = COLLECTORS.filter((c) => enabled.has(c.key) && missingConfig(c, ctx.env).length === 0);
     const unconfigured = COLLECTORS.filter((c) => enabled.has(c.key) && missingConfig(c, ctx.env).length > 0);

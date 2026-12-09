@@ -109,6 +109,8 @@ For a period of 7, 30 or 90 days, each company shows:
 - *deal news*: stories collected for the topic keywords (acquisitions, funding, IPO…) that name the company;
 - its busiest channel and its last mention.
 
+**Named watchlists.** Pick a list at the top of the tab, or *All companies*. **New watchlist** creates a list, optionally starting with the companies currently shown. **Rename** changes a list's name and description, and **Delete** removes the list but keeps its companies. A company can be on several lists. Adding a name that is already tracked puts that company on the current list; a new name creates the company. **Remove** on a row takes a company off the current list. In *All companies*, **Delete** stops tracking it. **Run this watchlist** collects only the active companies on that list. The run history shows which list ran. Migration `20261209000008_named_watchlists.sql` turns the seeded companies into the list "Real estate companies".
+
 **Mentions** opens the dashboard filtered to the company, and the deal-news count opens the dashboard searching for its name. The Keywords tab now lists topics only. The dashboard's keyword filter groups topics and companies.
 
 ## Schedule and clearing data
