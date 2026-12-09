@@ -1,0 +1,105 @@
+# REstack Social Listening (Supabase)
+
+REstack Social Listening watches social channels, news outlets and websites for the keywords your team sets up. It stores every mention, removes duplicates, scores sentiment and shows everything on a shared dashboard. It runs entirely on Supabase, so there is no server for you to host.
+
+| Piece | Supabase feature |
+|---|---|
+| Keywords, feeds, mentions, runs, settings | Postgres, with row-level security on every table |
+| Sign-in and team access | Supabase Auth: email/password or a magic link, plus a `members` table |
+| Collection from 11 channels | Edge Function `collect` (TypeScript) |
+| Scheduled runs | `pg_cron` + `pg_net` call the function every 5 minutes; the function decides whether a run is due |
+| Live run status | Realtime on the `runs` table |
+| Dashboard | A static page in `web/` that uses supabase-js |
+
+## Deploy
+
+You need the [Supabase CLI](https://supabase.com/docs/guides/cli) and a hosted Supabase project. In Project Settings > API Keys, create a publishable key and a secret key if the project doesn't have them yet. See [API keys](#api-keys) below.
+
+```bash
+# 1. Link this folder to your project and create the database
+supabase login
+supabase link --project-ref <your-project-ref>
+supabase db push
+
+# 2. Set the function secrets (CRON_SECRET is required; every other key is optional)
+cp supabase/functions/.env.example supabase/functions/.env   # then edit it
+supabase secrets set --env-file supabase/functions/.env
+
+# 3. Deploy the collector
+supabase functions deploy collect --no-verify-jwt
+```
+
+4. **Turn on the schedule.** Open `supabase/setup/vault.sql`, replace the two placeholders and run it in the Dashboard SQL editor. The cron secret must match the `CRON_SECRET` you set in step 2.
+5. **Configure Auth.** In the Dashboard, go to Authentication > URL Configuration. Set the Site URL to wherever the dashboard will be hosted (for local use, `http://127.0.0.1:3000`). Leave **Confirm email** on, because the email-domain auto-approval below depends on it.
+6. **Configure the dashboard.** Copy `web/config.example.js` to `web/config.js` and fill in the project URL and the **publishable** key (`sb_publishable_…`) from Project Settings > API Keys. The dashboard refuses to start if it finds a secret key there.
+7. **Run the dashboard.** Use `npm run serve` (which runs `python -m http.server 3000 --directory web`) and open http://127.0.0.1:3000. You can also host the `web/` folder on any static host, such as Netlify, Vercel, Azure Static Web Apps or GitHub Pages.
+8. **Sign up right away.** The first account created becomes the **admin**.
+
+## API keys
+
+Supabase is retiring the legacy JWT-based `anon` and `service_role` keys in early 2027. This app uses the new keys:
+
+| Where | Key | How it gets there |
+|---|---|---|
+| Dashboard (`web/config.js`) | Publishable key `sb_publishable_…` | You paste it in. It is safe to expose because row-level security protects the data. |
+| Edge Function `collect` | Secret key `sb_secret_…` | Supabase injects it automatically as `SUPABASE_SECRET_KEYS`. The function uses the key named `default`. |
+| pg_cron → function | Neither | A separate shared `CRON_SECRET`, so the schedule is unaffected. |
+
+The new keys aren't JWTs, which is why the function is deployed with `--no-verify-jwt`. It checks the signed-in user's access token itself.
+
+If no secret key exists yet, the function falls back to the legacy `service_role` key and logs a warning. To finish migrating:
+
+1. Create both keys.
+2. Update `web/config.js`.
+3. Redeploy the function.
+4. Check that **Run now** works, then turn off the legacy keys in the dashboard.
+
+## Team access
+
+- The first account to sign up is made an admin automatically.
+- Admins add people on the **Settings** tab. Each person has to sign up first; the admin then enters their email and picks a role.
+- An admin can also set **Auto-approve sign-ups from this email domain**. New accounts with a matching email address then become members automatically once they confirm their email.
+- Anyone else who signs up sees a "Waiting for access" screen and cannot read any data, because row-level security blocks every table for non-members.
+- Members manage keywords, channels and feeds, and triage mentions. Only admins can change settings and manage members.
+
+## Channels
+
+| Channel | Credentials (Edge Function secrets) |
+|---|---|
+| Google News, Bing News, GDELT, Hacker News | none |
+| Mastodon | none for hashtag timelines; `MASTODON_TOKEN` enables full-text search; `MASTODON_INSTANCE` |
+| Reddit | `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET` (free "script" app at reddit.com/prefs/apps) |
+| Bluesky | `BLUESKY_HANDLE`, `BLUESKY_APP_PASSWORD` |
+| YouTube | `YOUTUBE_API_KEY` |
+| NewsAPI | `NEWSAPI_KEY` |
+| X (Twitter) | `X_BEARER_TOKEN` (paid API tier) |
+| Websites & RSS feeds | none; add them on the **Sources** tab |
+
+The app skips any channel that has no credentials and marks it *needs key* on the dashboard. After you add a secret with `supabase secrets set`, the next run uses it; you don't need to redeploy. LinkedIn, Facebook and Instagram have no public search API, so they are not included.
+
+## How a run works
+
+1. A run starts in one of two ways: a member clicks **Run now**, or the cron job calls the function and the interval set under Settings has passed.
+2. The function records a `runs` row. A partial unique index allows only one run at a time. It then returns straight away and carries on in the background (`EdgeRuntime.waitUntil`).
+3. Every enabled channel is searched for every enabled keyword, six requests at a time. Custom feeds are downloaded once and matched against all keywords.
+4. Each result goes through four steps: exclude terms are applied, a sentiment score is added, the result is upserted with `ON CONFLICT DO NOTHING` on `(keyword_id, dedupe_key)`, and new rows are counted.
+5. The function deletes old mentions according to the retention setting (starred mentions are kept). If a webhook is configured, it posts a summary of the new mentions to Slack or Teams.
+
+Edge Functions have a time limit, so the function stops starting new searches after `RUN_BUDGET_SECONDS` (default 120). Searches it skips are listed in the run history. If a run is left marked as running for more than 15 minutes, it is marked *interrupted*.
+
+## Development
+
+```
+supabase/
+  migrations/…_init.sql      schema, RLS, RPCs (filtered_mentions, mention_stats, mark_mentions_read), cron job
+  functions/collect/index.ts HTTP entry: auth, cron check, Supabase-backed store
+  functions/_shared/         dependency-free logic: collectors, feed parser, runner, text utilities
+  setup/vault.sql            one-time schedule secrets
+web/                         static dashboard (index.html, app.js, styles.css, config.js)
+tests/collect.test.ts        unit and run tests for the shared logic
+legacy/python/               the earlier self-hosted FastAPI version (no longer used)
+```
+
+- `npm test` runs the tests with Node 22.18 or later, which runs TypeScript directly. You don't need to install anything.
+- To add a channel, add a `Collector` in `functions/_shared/collectors.ts`, register it in `COLLECTORS`, and add its key to the `sources` seed in a new migration.
+- Sentiment comes from a small word-list scorer with negation handling. It is good enough for sorting a feed but is not a substitute for a model.

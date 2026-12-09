@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>REstack Social Listening</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Roboto+Slab:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <script src="config.js"></script>
+</head>
+<body>
+
+<!-- ======================== SIGN IN ======================== -->
+<div id="screen-auth" class="auth-wrap" hidden>
+  <div class="auth-card">
+    <div class="brand"><span class="logo">RE</span><span>REstack <b>Social Listening</b></span></div>
+    <form id="auth-form">
+      <input name="email" type="email" placeholder="Work email" required autocomplete="email">
+      <input name="password" type="password" placeholder="Password" required minlength="8" autocomplete="current-password">
+      <button class="btn primary" id="auth-submit">Sign in</button>
+    </form>
+    <div class="auth-alt">
+      <button class="link" id="auth-toggle">Create an account</button>
+      <button class="link" id="auth-magic">Email me a sign-in link</button>
+    </div>
+    <div id="auth-msg" class="auth-msg muted"></div>
+  </div>
+</div>
+
+<!-- ======================== WAITING FOR ACCESS ======================== -->
+<div id="screen-pending" class="auth-wrap" hidden>
+  <div class="auth-card">
+    <div class="brand"><span class="logo">RE</span><span>REstack <b>Social Listening</b></span></div>
+    <h3>Waiting for access</h3>
+    <p class="muted">You're signed in as <b id="pending-email"></b>, but an admin hasn't added your account yet. Ask an admin to add you on the Settings tab, then reload this page.</p>
+    <button class="btn" data-signout>Sign out</button>
+  </div>
+</div>
+
+<!-- ======================== APP ======================== -->
+<div id="screen-app" hidden>
+<header class="topbar">
+  <div class="brand"><span class="logo">RE</span><span>REstack <b>Social Listening</b></span></div>
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-view="dashboard">Dashboard</button>
+    <button class="tab" data-view="keywords">Keywords</button>
+    <button class="tab" data-view="sources">Sources</button>
+    <button class="tab" data-view="settings">Settings</button>
+  </nav>
+  <div class="run-box">
+    <span id="run-status" class="muted"></span>
+    <button id="run-now" class="btn primary">Run now</button>
+    <span class="user-box"><span id="user-email" class="muted"></span><button class="link" data-signout>Sign out</button></span>
+  </div>
+</header>
+
+<main>
+  <!-- ======================== DASHBOARD ======================== -->
+  <section id="view-dashboard" class="view active">
+    <div class="filters">
+      <select id="f-keyword"><option value="">All keywords</option></select>
+      <select id="f-source"><option value="">All sources</option></select>
+      <select id="f-sentiment">
+        <option value="">Any sentiment</option>
+        <option value="positive">Positive</option>
+        <option value="neutral">Neutral</option>
+        <option value="negative">Negative</option>
+      </select>
+      <div class="seg" id="f-days">
+        <button data-days="1">24h</button><button data-days="7" class="on">7d</button>
+        <button data-days="30">30d</button><button data-days="90">90d</button><button data-days="">All</button>
+      </div>
+      <input id="f-q" type="search" placeholder="Search mentions…">
+      <label class="check"><input id="f-unread" type="checkbox"> Unread</label>
+      <label class="check"><input id="f-starred" type="checkbox"> Starred</label>
+    </div>
+
+    <div class="tiles">
+      <div class="tile"><div class="tile-label">Mentions</div><div class="tile-value" id="t-total">–</div></div>
+      <div class="tile"><div class="tile-label">Unread</div><div class="tile-value" id="t-unread">–</div></div>
+      <div class="tile"><div class="tile-label">Net sentiment</div><div class="tile-value" id="t-net">–</div><div class="tile-sub" id="t-net-sub"></div></div>
+      <div class="tile"><div class="tile-label">Top source</div><div class="tile-value small" id="t-top">–</div></div>
+    </div>
+
+    <div class="charts">
+      <div class="card wide">
+        <div class="card-head"><h3>Mentions per day</h3><button class="link" data-table="daily">Table</button></div>
+        <div id="c-daily" class="chart"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h3>By source</h3><button class="link" data-table="source">Table</button></div>
+        <div id="c-source" class="hbars"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h3>Sentiment</h3></div>
+        <div id="c-sentiment"></div>
+        <h3 class="mt">Top outlets &amp; communities</h3>
+        <div id="c-outlets" class="hbars"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3>Mentions <span class="muted" id="m-count"></span></h3>
+        <div class="actions">
+          <button class="btn" id="mark-read">Mark all read</button>
+          <button class="btn" id="export">Export CSV</button>
+        </div>
+      </div>
+      <ul id="mentions" class="mentions"></ul>
+      <div class="pager"><button class="btn" id="more">Load more</button></div>
+    </div>
+  </section>
+
+  <!-- ======================== KEYWORDS ======================== -->
+  <section id="view-keywords" class="view">
+    <div class="card">
+      <h3>Add keyword</h3>
+      <p class="muted">Use a word or an exact phrase (e.g. <i>REstack</i>, <i>property management software</i>). Exclusions are comma-separated terms; mentions containing any of them are dropped.</p>
+      <form id="kw-form" class="row-form">
+        <input name="term" placeholder="Keyword or phrase" required minlength="2" maxlength="200">
+        <input name="exclude" placeholder="Exclude terms (optional, comma-separated)" maxlength="1000">
+        <button class="btn primary">Add</button>
+      </form>
+    </div>
+    <div class="card">
+      <h3>Monitored keywords</h3>
+      <table class="tbl"><thead><tr><th>Keyword</th><th>Excludes</th><th class="num">Mentions</th><th>Active</th><th></th></tr></thead>
+        <tbody id="kw-list"></tbody></table>
+    </div>
+  </section>
+
+  <!-- ======================== SOURCES ======================== -->
+  <section id="view-sources" class="view">
+    <div class="card">
+      <h3>Channels</h3>
+      <p class="muted">Channels marked <span class="pill warn">needs key</span> are skipped until their credentials are added as Edge Function secrets (<code>supabase secrets set …</code>).</p>
+      <div id="src-list" class="src-grid"></div>
+    </div>
+    <div class="card">
+      <h3>Websites &amp; RSS feeds</h3>
+      <p class="muted">Add any RSS/Atom feed, or a plain web page to watch (e.g. a competitor's press page). Each is fetched once per run and matched against all keywords.</p>
+      <form id="feed-form" class="row-form">
+        <input name="name" placeholder="Name" required maxlength="200">
+        <input name="url" type="url" placeholder="https://…" required>
+        <select name="kind"><option value="rss">RSS / Atom feed</option><option value="page">Web page</option></select>
+        <button class="btn primary">Add</button>
+      </form>
+      <table class="tbl"><thead><tr><th>Name</th><th>URL</th><th>Type</th><th>Active</th><th></th></tr></thead>
+        <tbody id="feed-list"></tbody></table>
+    </div>
+  </section>
+
+  <!-- ======================== SETTINGS ======================== -->
+  <section id="view-settings" class="view">
+    <div class="card">
+      <h3>Collection</h3>
+      <p class="muted admin-note" hidden>Only admins can change these settings.</p>
+      <form id="settings-form" class="stack-form">
+        <fieldset id="settings-fields">
+          <label>Run automatically every <input name="interval_minutes" type="number" min="0" max="1440" class="w-sm"> minutes <span class="muted">(0 = manual only; checked every 5 minutes)</span></label>
+          <label>Keep mentions for <input name="retention_days" type="number" min="0" max="3650" class="w-sm"> days <span class="muted">(starred are kept; 0 = forever)</span></label>
+          <label>Alert webhook (Slack / Teams incoming webhook)<input name="webhook_url" type="url" placeholder="https://hooks.slack.com/…"></label>
+          <label>Auto-approve sign-ups from this email domain <span class="muted">(blank = admins add everyone manually)</span><input name="allowed_email_domain" placeholder="example.com"></label>
+          <div class="admin-only"><button class="btn primary">Save settings</button> <span id="settings-msg" class="muted"></span></div>
+        </fieldset>
+      </form>
+    </div>
+    <div class="card">
+      <h3>Team members</h3>
+      <form id="member-form" class="row-form admin-only">
+        <input name="email" type="email" placeholder="Email of someone who has signed up" required>
+        <select name="role"><option value="member">Member</option><option value="admin">Admin</option></select>
+        <button class="btn primary">Add / update</button>
+      </form>
+      <table class="tbl"><thead><tr><th>Email</th><th>Role</th><th>Added</th><th></th></tr></thead>
+        <tbody id="member-list"></tbody></table>
+    </div>
+    <div class="card">
+      <h3>Recent runs</h3>
+      <table class="tbl"><thead><tr><th>Started</th><th>Trigger</th><th>Status</th><th class="num">New</th><th>Details</th></tr></thead>
+        <tbody id="run-list"></tbody></table>
+    </div>
+  </section>
+</main>
+</div>
+
+<div id="tooltip" class="tooltip" hidden></div>
+<dialog id="table-dialog"><form method="dialog"><div id="table-body"></div><button class="btn">Close</button></form></dialog>
+<div id="toast" class="toast" hidden></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

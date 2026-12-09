@@ -1,0 +1,159 @@
+// Run with: npm test   (Node 22.18+ runs TypeScript directly)
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { catalogue, matchFeed, unwrapBing, type Ctx } from "../supabase/functions/_shared/collectors.ts";
+import { parseFeed } from "../supabase/functions/_shared/feed.ts";
+import { type MentionRow, runCollection, type Store, type Summary } from "../supabase/functions/_shared/runner.ts";
+import { containsTerm, isExcluded, parseExcludes, sentiment, stripHtml, toIso } from "../supabase/functions/_shared/text.ts";
+
+test("containsTerm matches whole words and phrases", () => {
+  assert.ok(containsTerm("We love REstack tools", "restack"));
+  assert.ok(!containsTerm("restacked shelves", "restack"));
+  assert.ok(containsTerm("Best property management software 2026", "property management software"));
+  assert.ok(containsTerm("Ça marche à Montréal", "Montréal"));
+});
+
+test("exclude terms", () => {
+  const ex = parseExcludes("jobs, hiring ,");
+  assert.deepEqual(ex, ["jobs", "hiring"]);
+  assert.ok(isExcluded("REstack is hiring", ex));
+  assert.ok(!isExcluded("REstack launches product", ex));
+});
+
+test("sentiment with negation", () => {
+  assert.equal(sentiment("Great product, excellent support").label, "positive");
+  assert.equal(sentiment("Terrible outage, customers angry").label, "negative");
+  assert.equal(sentiment("This is not good").label, "negative");
+  assert.equal(sentiment("It isn't good at all").label, "negative");
+  assert.equal(sentiment("The meeting is on Tuesday").label, "neutral");
+});
+
+test("toIso handles GDELT, RFC-822, epoch and junk", () => {
+  assert.equal(toIso("20261209T120000Z"), "2026-12-09T12:00:00Z");
+  assert.equal(toIso("Wed, 09 Dec 2026 12:00:00 GMT"), "2026-12-09T12:00:00Z");
+  assert.equal(toIso(0), "1970-01-01T00:00:00Z");
+  assert.equal(toIso("garbage"), null);
+});
+
+test("stripHtml decodes entity-encoded HTML", () => {
+  assert.equal(stripHtml("&lt;a href=&quot;x&quot;&gt;Hello&lt;/a&gt; &amp; bye&#8230;"), "Hello & bye…");
+  assert.equal(stripHtml("<![CDATA[<p>Hi <b>there</b></p>]]>"), "Hi there");
+});
+
+test("parseFeed reads RSS (Google News style) and Atom", () => {
+  const rss = `<?xml version="1.0"?><rss><channel><title>t</title>
+    <item><title>REstack expands &amp; grows</title><link>https://example.com/a</link>
+      <description>&lt;a href="https://x"&gt;REstack&lt;/a&gt;</description>
+      <pubDate>Wed, 09 Dec 2026 12:00:00 GMT</pubDate><source url="https://pub">The Pub</source></item>
+  </channel></rss>`;
+  const [e] = parseFeed(rss);
+  assert.equal(e.title, "REstack expands & grows");
+  assert.equal(e.link, "https://example.com/a");
+  assert.equal(e.sourceName, "The Pub");
+  assert.equal(stripHtml(e.summary), "REstack");
+
+  const atom = `<feed xmlns="http://www.w3.org/2005/Atom"><entry><title type="html">Post</title>
+    <link rel="replies" href="https://example.com/c"/><link rel="alternate" href="https://example.com/p?a=1&amp;b=2"/>
+    <author><name>Ann</name></author><updated>2026-12-09T10:00:00Z</updated><summary>Body</summary></entry></feed>`;
+  const [a] = parseFeed(atom);
+  assert.equal(a.link, "https://example.com/p?a=1&b=2");
+  assert.equal(a.author, "Ann");
+  assert.equal(a.published, "2026-12-09T10:00:00Z");
+});
+
+test("unwrapBing returns the real article URL", () => {
+  assert.equal(unwrapBing("http://www.bing.com/news/apiclick.aspx?ref=FexRss&url=https%3a%2f%2fnews.example%2fa&tid=123"), "https://news.example/a");
+  assert.equal(unwrapBing("https://news.example/b"), "https://news.example/b");
+});
+
+test("matchFeed for web pages creates one deduped mention per passage", async () => {
+  const feed = { id: 1, name: "Site", url: "https://example.com", kind: "page" as const };
+  const html = "<html><title>News</title><body><script>REstack()</script>REstack wins award</body></html>";
+  const [m] = await matchFeed(feed, html, "REstack");
+  assert.equal(m.title, "News");
+  assert.match(m.snippet!, /wins award/);
+  assert.match(m.dedupeKey!, /^https:\/\/example\.com#[0-9a-f]{40}$/);
+  assert.deepEqual(await matchFeed(feed, html, "absent"), []);
+});
+
+test("catalogue flags channels missing credentials", () => {
+  const cat = catalogue({ YOUTUBE_API_KEY: "k" });
+  assert.equal(cat.find((c) => c.key === "youtube")!.configured, true);
+  assert.deepEqual(cat.find((c) => c.key === "reddit")!.missing, ["REDDIT_CLIENT_ID", "REDDIT_CLIENT_SECRET"]);
+  assert.equal(cat.find((c) => c.key === "google_news")!.configured, true);
+});
+
+// ---------------------------------------------------------------- full run with a fake store and fake HTTP
+function memoryStore(enabled: string[]) {
+  const mentions: MentionRow[] = [];
+  const finished: Array<{ status: string; n: number; summary: Summary }> = [];
+  const store: Store = {
+    keywords: async () => [{ id: 1, term: "REstack", exclude: "jobs" }],
+    enabledSources: async () => new Set(enabled),
+    feeds: async () => [
+      { id: 1, name: "Blog", url: "https://blog.example/rss", kind: "rss" },
+      { id: 2, name: "Broken", url: "https://down.example/rss", kind: "rss" },
+    ],
+    insertMentions: async (rows) => {
+      const fresh = rows.filter((r) => !mentions.some((m) => m.keyword_id === r.keyword_id && m.dedupe_key === r.dedupe_key));
+      mentions.push(...fresh);
+      return fresh;
+    },
+    settings: async () => ({ retention_days: 90, webhook_url: "https://hooks.example/x" }),
+    purgeOlderThan: async () => {},
+    finishRun: async (_id, status, n, summary) => void finished.push({ status, n, summary }),
+  };
+  return { store, mentions, finished };
+}
+
+function fakeFetch(webhooks: string[]): typeof fetch {
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const ok = (body: string, type = "application/json") => new Response(body, { status: 200, headers: { "Content-Type": type } });
+    if (url.startsWith("https://hn.algolia.com")) {
+      return ok(JSON.stringify({ hits: [
+        { objectID: "1", title: "REstack is great", created_at_i: 1765274400 },
+        { objectID: "2", title: "REstack jobs board", created_at_i: 1765274400 },
+      ] }));
+    }
+    if (url.startsWith("https://blog.example")) {
+      return ok(`<rss><channel><item><title>Why REstack works</title><link>https://blog.example/1</link></item>
+        <item><title>Unrelated</title><link>https://blog.example/2</link></item></channel></rss>`, "application/rss+xml");
+    }
+    if (url.startsWith("https://hooks.example")) {
+      webhooks.push(String(init?.body));
+      return ok("ok");
+    }
+    return new Response("nope", { status: 503 });
+  }) as typeof fetch;
+}
+
+test("runCollection filters, dedupes, records errors and notifies", async () => {
+  const webhooks: string[] = [];
+  const { store, mentions, finished } = memoryStore(["hackernews", "web", "youtube"]);
+  const ctx: Ctx = { fetch: fakeFetch(webhooks), env: {}, userAgent: "test" };
+
+  const first = await runCollection(store, ctx, { runId: 1 });
+  assert.equal(first.newMentions, 2); // HN story + matching blog post; "jobs" excluded; youtube skipped (no key)
+  assert.deepEqual(mentions.map((m) => m.url).sort(), ["https://blog.example/1", "https://news.ycombinator.com/item?id=1"]);
+  assert.equal(mentions.find((m) => m.source === "hackernews")!.sentiment_label, "positive");
+  assert.equal(first.summary.web.errors[0], "Broken: HTTP 503");
+  assert.equal(first.status, "ok"); // web still produced results despite one broken feed
+  assert.equal(first.summary.youtube, undefined);
+  assert.equal(webhooks.length, 1);
+  assert.match(webhooks[0], /2 new mention/);
+
+  const second = await runCollection(store, ctx, { runId: 2 });
+  assert.equal(second.newMentions, 0); // deduped across runs
+  assert.equal(webhooks.length, 1); // no alert when nothing is new
+  assert.equal(finished.length, 2);
+});
+
+test("runCollection skips work past the time budget", async () => {
+  const { store } = memoryStore(["hackernews"]);
+  const ctx: Ctx = { fetch: fakeFetch([]), env: {}, userAgent: "test" };
+  const r = await runCollection(store, ctx, { runId: 3, budgetMs: -1 });
+  assert.deepEqual(r.summary.hackernews.errors, ["Skipped: run time budget reached"]);
+  assert.equal(r.status, "failed");
+});

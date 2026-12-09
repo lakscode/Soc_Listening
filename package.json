@@ -1,0 +1,9 @@
+{
+  "name": "restack-social-listening",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/*.test.ts",
+    "serve": "python -m http.server 3000 --directory web"
+  }
+}

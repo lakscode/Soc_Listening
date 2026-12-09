@@ -1,0 +1,126 @@
+// Text helpers: HTML stripping, date normalisation, keyword matching and sentiment.
+// Dependency-free so it runs unchanged on Deno (Edge Functions) and Node (tests).
+
+const NAMED: Record<string, string> = {
+  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", mdash: "—", ndash: "–", hellip: "…",
+  rsquo: "’", lsquo: "‘", ldquo: "“", rdquo: "”", copy: "©", reg: "®", trade: "™", bull: "•", middot: "·",
+};
+
+export function decodeEntities(s: string): string {
+  return s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e: string) => {
+    if (e[0] === "#") {
+      const code = e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+      return Number.isFinite(code) && code > 0 && code < 0x110000 ? String.fromCodePoint(code) : m;
+    }
+    return NAMED[e.toLowerCase()] ?? m;
+  });
+}
+
+export function unwrapCdata(s: string): string {
+  return s.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1");
+}
+
+const SCRIPT_RE = /<(script|style|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const TAG_RE = /<[^>]+>/g;
+
+export function stripHtml(value: string | null | undefined): string {
+  if (!value) return "";
+  let s = unwrapCdata(value).replace(SCRIPT_RE, " ").replace(TAG_RE, " ");
+  s = decodeEntities(s);
+  // Feeds often entity-encode their HTML, so a second pass removes the tags revealed by decoding.
+  s = s.replace(SCRIPT_RE, " ").replace(TAG_RE, " ");
+  return s.replace(/\s+/g, " ").trim();
+}
+
+export function truncate(value: string, limit = 400): string {
+  return value.length <= limit ? value : value.slice(0, limit - 1).trimEnd() + "…";
+}
+
+/** Normalise epoch seconds / ISO / RFC-822 / GDELT (20261209T120000Z) dates to ISO-8601 UTC. */
+export function toIso(value: unknown): string | null {
+  if (value === null || value === undefined || value === "") return null;
+  let d: Date;
+  if (typeof value === "number") {
+    d = new Date(value * 1000);
+  } else {
+    const s = String(value).trim();
+    const g = s.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/);
+    d = g ? new Date(Date.UTC(+g[1], +g[2] - 1, +g[3], +g[4], +g[5], +g[6])) : new Date(s);
+  }
+  if (isNaN(d.getTime())) return null;
+  d.setUTCMilliseconds(0);
+  return d.toISOString().replace(".000Z", "Z");
+}
+
+export async function digest(text: string): Promise<string> {
+  const buf = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export function parseExcludes(exclude: string): string[] {
+  return (exclude || "").split(",").map((t) => t.trim().toLowerCase()).filter(Boolean);
+}
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Case-insensitive whole-word / phrase match. */
+export function containsTerm(text: string, term: string): boolean {
+  const t = term.trim().replace(/^"|"$/g, "");
+  if (!t) return false;
+  return new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRe(t)}(?![\\p{L}\\p{N}_])`, "iu").test(text || "");
+}
+
+export function isExcluded(text: string, excludes: string[]): boolean {
+  return excludes.some((ex) => containsTerm(text, ex));
+}
+
+export function snippetAround(text: string, term: string, radius = 160): string {
+  const m = new RegExp(escapeRe(term.trim()), "i").exec(text);
+  if (!m) return truncate(text, radius * 2);
+  const start = Math.max(0, m.index - radius);
+  const end = Math.min(text.length, m.index + m[0].length + radius);
+  return (start ? "…" : "") + text.slice(start, end).trim() + (end < text.length ? "…" : "");
+}
+
+/** Wrap multi-word terms in quotes so search engines treat them as a phrase. */
+export function quoted(term: string): string {
+  const t = term.trim();
+  return t.includes(" ") && !t.startsWith('"') ? `"${t}"` : t;
+}
+
+// ---------------------------------------------------------------- sentiment
+// A compact lexicon scorer with negation handling: fine for triaging a feed, not a model.
+const POS = new Set(`good great excellent amazing awesome best better love loved loves like liked fantastic wonderful
+positive success successful win wins winning won strong growth grow growing gain gains profit profitable innovative
+innovation impressive happy glad pleased delighted recommend recommended reliable trusted trust easy helpful benefit
+benefits improve improved improving improvement record outstanding superb brilliant leading leader award awarded
+praise praised celebrate celebrated exciting excited favorite secure safe efficient boost boosted upgrade upgraded
+thrive thriving robust rally soar soared surge surged breakthrough partnership launch launched`.split(/\s+/));
+const NEG = new Set(`bad poor terrible awful worst worse hate hated hates dislike horrible negative fail failed fails
+failure loss losses lose losing lost weak decline declined declining drop dropped fall fell falling crash crashed scam
+fraud lawsuit sued sue suing problem problems issue issues bug bugs broken outage down risk risky angry upset
+disappointed disappointing disappointment complaint complaints concern concerns warning warn slow expensive
+overpriced layoff layoffs fired scandal breach hacked hack leak leaked vulnerable vulnerability delay delayed cancel
+cancelled canceled recall recalled fine fined penalty investigation probe controversy plunge plunged slump slumped
+bankrupt bankruptcy struggle struggling crisis threat toxic misleading`.split(/\s+/));
+const NEGATORS = new Set(["not", "no", "never", "without", "hardly", "isnt", "wasnt", "dont", "doesnt", "didnt",
+  "cannot", "cant", "wont", "aint", "nt"]);
+
+export type SentimentLabel = "positive" | "neutral" | "negative";
+
+export function sentiment(text: string): { score: number; label: SentimentLabel } {
+  const words = ((text || "").toLowerCase().match(/[a-z']+/g) ?? []).map((w) => w.replace(/'/g, ""));
+  let score = 0;
+  let hits = 0;
+  words.forEach((w, i) => {
+    let p = POS.has(w) ? 1 : NEG.has(w) ? -1 : 0;
+    if (!p) return;
+    if (words.slice(Math.max(0, i - 3), i).some((prev) => NEGATORS.has(prev))) p = -p;
+    score += p;
+    hits++;
+  });
+  if (!hits) return { score: 0, label: "neutral" };
+  const norm = Math.max(-1, Math.min(1, score / Math.max(3, hits)));
+  const label: SentimentLabel = norm >= 0.2 ? "positive" : norm <= -0.2 ? "negative" : "neutral";
+  return { score: Math.round(norm * 1000) / 1000, label };
+}

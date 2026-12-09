@@ -1,0 +1,627 @@
+import { createClient } from "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm";
+
+// ------------------------------------------------------------------ setup
+const cfg = window.SOCLISTEN_CONFIG ?? {};
+// supabaseAnonKey is the pre-2027 name; legacy anon JWTs stop working when Supabase retires them.
+const publicKey = cfg.supabasePublishableKey ?? cfg.supabaseAnonKey ?? "";
+
+function configError(msg) {
+  document.body.innerHTML = `<div class="auth-wrap"><div class="auth-card"><h3>Configuration needed</h3>
+    <p class="muted">${msg}</p></div></div>`;
+  throw new Error(msg.replace(/<[^>]+>/g, ""));
+}
+if (!cfg.supabaseUrl || cfg.supabaseUrl.includes("<") || !publicKey || publicKey.includes("<")) {
+  configError("Copy <code>web/config.example.js</code> to <code>web/config.js</code> and fill in your Supabase project URL and publishable key.");
+}
+// A secret key in the browser would bypass row-level security for anyone who opens the page.
+function jwtRole(key) {
+  try {
+    const payload = key.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    return JSON.parse(atob(payload.padEnd(Math.ceil(payload.length / 4) * 4, "="))).role;
+  } catch {
+    return null;
+  }
+}
+if (publicKey.startsWith("sb_secret_") || jwtRole(publicKey) === "service_role") {
+  configError("<code>web/config.js</code> contains a <b>secret</b> key. Replace it with the <b>publishable</b> key (<code>sb_publishable_…</code>) and rotate the exposed secret key in the Supabase dashboard.");
+}
+if (!publicKey.startsWith("sb_publishable_")) {
+  console.warn("Using a legacy anon key. Switch web/config.js to a publishable key (sb_publishable_…) before legacy keys are retired.");
+}
+const sb = createClient(cfg.supabaseUrl, publicKey);
+
+// Shown until the collect function answers with the live catalogue (which also says what's configured).
+const FALLBACK_SOURCES = [
+  ["google_news", "Google News", "news"], ["bing_news", "Bing News", "news"], ["gdelt", "GDELT (global news)", "news"],
+  ["newsapi", "NewsAPI", "news"], ["reddit", "Reddit", "social"], ["hackernews", "Hacker News", "social"],
+  ["mastodon", "Mastodon", "social"], ["bluesky", "Bluesky", "social"], ["youtube", "YouTube", "social"],
+  ["x", "X (Twitter)", "social"], ["web", "Websites & RSS feeds", "web"],
+].map(([key, label, category]) => ({ key, label, category, description: "", configured: true, missing: [] }));
+
+// ------------------------------------------------------------------ helpers
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmt = new Intl.NumberFormat();
+
+function must({ data, error, count }) {
+  if (error) throw new Error(error.code === "23505" ? "That already exists" : error.message);
+  return count !== undefined && count !== null ? { data, count } : data;
+}
+
+async function invoke(body) {
+  const { data, error } = await sb.functions.invoke("collect", { body });
+  if (error) {
+    let msg = error.message;
+    try { msg = (await error.context.json()).error ?? msg; } catch {}
+    throw new Error(msg);
+  }
+  return data;
+}
+
+function toast(msg) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => (t.hidden = true), 4000);
+}
+const guard = (fn) => async (...args) => { try { await fn(...args); } catch (err) { toast(err.message); } };
+
+function timeAgo(iso) {
+  if (!iso) return "";
+  const s = (Date.now() - new Date(iso).getTime()) / 1000;
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  if (s < 86400 * 30) return `${Math.floor(s / 86400)}d ago`;
+  return new Date(iso).toLocaleDateString();
+}
+
+const tip = $("#tooltip");
+function showTip(e, html) {
+  tip.innerHTML = html;
+  tip.hidden = false;
+  tip.style.left = `${Math.min(e.clientX + 12, window.innerWidth - tip.offsetWidth - 8)}px`;
+  tip.style.top = `${e.clientY - tip.offsetHeight - 10}px`;
+}
+const hideTip = () => (tip.hidden = true);
+
+// ------------------------------------------------------------------ state
+const state = {
+  user: null, role: null, sources: FALLBACK_SOURCES, keywords: [], days: "7", offset: 0, pageSize: 50,
+  stats: null, settings: null, runs: [], booted: false,
+};
+const isAdmin = () => state.role === "admin";
+const sourceLabel = (key) => state.sources.find((s) => s.key === key)?.label ?? key;
+
+function filters() {
+  const f = {};
+  if ($("#f-keyword").value) f.keyword_id = Number($("#f-keyword").value);
+  if ($("#f-source").value) f.source = $("#f-source").value;
+  if ($("#f-sentiment").value) f.sentiment = $("#f-sentiment").value;
+  if ($("#f-q").value.trim()) f.q = $("#f-q").value.trim();
+  if (state.days) f.days = Number(state.days);
+  if ($("#f-unread").checked) f.unread = true;
+  if ($("#f-starred").checked) f.starred = true;
+  return f;
+}
+
+// ------------------------------------------------------------------ auth
+function show(screen) {
+  for (const id of ["screen-auth", "screen-pending", "screen-app"]) $(`#${id}`).hidden = id !== screen;
+}
+
+let signUpMode = false;
+const authMsg = (msg, isErr = false) => { $("#auth-msg").textContent = msg; $("#auth-msg").classList.toggle("err", isErr); };
+
+$("#auth-toggle").addEventListener("click", () => {
+  signUpMode = !signUpMode;
+  $("#auth-submit").textContent = signUpMode ? "Create account" : "Sign in";
+  $("#auth-toggle").textContent = signUpMode ? "I already have an account" : "Create an account";
+  authMsg("");
+});
+
+$("#auth-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const creds = { email: f.get("email").trim(), password: f.get("password") };
+  authMsg(signUpMode ? "Creating account…" : "Signing in…");
+  const { data, error } = signUpMode
+    ? await sb.auth.signUp({ ...creds, options: { emailRedirectTo: location.origin + location.pathname } })
+    : await sb.auth.signInWithPassword(creds);
+  if (error) return authMsg(error.message, true);
+  if (signUpMode && !data.session) authMsg("Check your inbox to confirm your email, then sign in.");
+});
+
+$("#auth-magic").addEventListener("click", async () => {
+  const email = $("#auth-form").elements.email.value.trim();
+  if (!email) return authMsg("Enter your email first.", true);
+  const { error } = await sb.auth.signInWithOtp({ email, options: { emailRedirectTo: location.origin + location.pathname, shouldCreateUser: false } });
+  authMsg(error ? error.message : "Sign-in link sent. Check your inbox.", Boolean(error));
+});
+
+$$("[data-signout]").forEach((b) => b.addEventListener("click", () => sb.auth.signOut()));
+
+async function onSession(session) {
+  if (!session) {
+    state.user = null;
+    show("screen-auth");
+    return;
+  }
+  if (state.user?.id === session.user.id && state.booted) return; // token refresh
+  state.user = session.user;
+  const { data: me } = await sb.from("members").select("role").eq("user_id", session.user.id).maybeSingle();
+  if (!me) {
+    $("#pending-email").textContent = session.user.email;
+    show("screen-pending");
+    return;
+  }
+  state.role = me.role;
+  $("#user-email").textContent = session.user.email;
+  show("screen-app");
+  if (!state.booted) await boot();
+}
+
+// ------------------------------------------------------------------ tabs
+$$(".tab").forEach((b) => b.addEventListener("click", () => {
+  $$(".tab").forEach((t) => t.classList.toggle("active", t === b));
+  $$(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${b.dataset.view}`));
+  guard(({ dashboard: refreshDashboard, keywords: loadKeywords, sources: loadSources, settings: loadSettings })[b.dataset.view])();
+}));
+
+// ------------------------------------------------------------------ dashboard
+async function refreshDashboard() {
+  state.offset = 0;
+  const [stats] = await Promise.all([sb.rpc("mention_stats", { f: filters() }).then(must), loadMentions(false)]);
+  state.stats = stats;
+  renderStats(stats);
+}
+
+function renderStats(s) {
+  $("#t-total").textContent = fmt.format(s.total);
+  $("#t-unread").textContent = fmt.format(s.unread);
+  const sent = Object.fromEntries(s.by_sentiment.map((r) => [r.label, r.n]));
+  const pos = sent.positive || 0, neg = sent.negative || 0, neu = sent.neutral || 0;
+  const tot = pos + neg + neu;
+  $("#t-net").textContent = tot ? `${pos - neg >= 0 ? "+" : ""}${Math.round(((pos - neg) / tot) * 100)}` : "–";
+  $("#t-net-sub").textContent = tot ? `${pos} positive · ${neg} negative` : "";
+  $("#t-top").textContent = s.by_source[0] ? `${sourceLabel(s.by_source[0].source)} (${fmt.format(s.by_source[0].n)})` : "–";
+  renderDaily(s.daily);
+  renderHBars($("#c-source"), s.by_source.map((r) => ({ label: sourceLabel(r.source), n: r.n })));
+  renderHBars($("#c-outlets"), s.top_outlets.map((r) => ({ label: r.name, n: r.n })));
+  renderSentiment(pos, neu, neg);
+}
+
+function fillDays(daily) {
+  if (!daily.length) return [];
+  const map = new Map(daily.map((d) => [d.day, d.n]));
+  const end = new Date(); end.setUTCHours(0, 0, 0, 0);
+  const span = state.days ? Number(state.days) : null;
+  let start = new Date(`${daily[0].day}T00:00:00Z`);
+  if (span) { const s = new Date(end); s.setUTCDate(s.getUTCDate() - span + 1); start = s; }
+  const out = [];
+  for (let d = new Date(start); d <= end; d.setUTCDate(d.getUTCDate() + 1)) {
+    const key = d.toISOString().slice(0, 10);
+    out.push({ day: key, n: map.get(key) || 0 });
+  }
+  return out.length > 180 ? out.slice(-180) : out;
+}
+
+function niceMax(v) {
+  if (v <= 4) return 4;
+  const pow = 10 ** Math.floor(Math.log10(v));
+  return [1, 2, 2.5, 5, 10].find((m) => m * pow * 4 >= v) * pow * 4;
+}
+
+function renderDaily(daily) {
+  const el = $("#c-daily");
+  const data = fillDays(daily);
+  if (!data.length) { el.innerHTML = `<div class="empty">No mentions in this range yet. Add keywords and press <b>Run now</b>.</div>`; return; }
+  const W = el.clientWidth || 800, H = el.clientHeight || 200, L = 36, B = 22, T = 8;
+  const max = niceMax(Math.max(...data.map((d) => d.n)));
+  const bw = (W - L) / data.length;
+  const barW = Math.max(2, Math.min(28, bw - 2));
+  const y = (v) => T + (H - T - B) * (1 - v / max);
+  const ticks = [0, max / 4, max / 2, (3 * max) / 4, max];
+  const labelEvery = Math.ceil(data.length / Math.max(1, Math.floor((W - L) / 60)));
+  const fmtDay = (d) => new Date(`${d}T00:00:00Z`).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+  let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Mentions per day">`;
+  svg += ticks.map((t) => `<line class="gridline" x1="${L}" x2="${W}" y1="${y(t)}" y2="${y(t)}"/><g class="axis"><text x="${L - 6}" y="${y(t) + 4}" text-anchor="end">${fmt.format(t)}</text></g>`).join("");
+  data.forEach((d, i) => {
+    const x = L + i * bw + (bw - barW) / 2;
+    const top = y(d.n), h = y(0) - top, r = Math.min(4, barW / 2, h);
+    if (d.n > 0) svg += `<path class="bar" data-i="${i}" d="M${x},${y(0)} V${top + r} Q${x},${top} ${x + r},${top} H${x + barW - r} Q${x + barW},${top} ${x + barW},${top + r} V${y(0)} Z"/>`;
+    svg += `<rect class="bar-hit" data-i="${i}" x="${L + i * bw}" y="${T}" width="${bw}" height="${H - T - B}"/>`;
+    if (i % labelEvery === 0) svg += `<g class="axis"><text x="${L + i * bw + bw / 2}" y="${H - 5}" text-anchor="middle">${fmtDay(d.day)}</text></g>`;
+  });
+  el.innerHTML = svg + "</svg>";
+  $$(".bar-hit", el).forEach((r) => {
+    const d = data[r.dataset.i];
+    const bar = $(`.bar[data-i="${r.dataset.i}"]`, el);
+    r.addEventListener("mousemove", (e) => { bar?.classList.add("hover"); showTip(e, `<b>${fmtDay(d.day)}</b><br>${fmt.format(d.n)} mentions`); });
+    r.addEventListener("mouseleave", () => { bar?.classList.remove("hover"); hideTip(); });
+  });
+}
+
+function renderHBars(el, rows) {
+  if (!rows.length) { el.innerHTML = `<div class="empty">No data</div>`; return; }
+  const max = Math.max(...rows.map((r) => r.n));
+  el.innerHTML = rows.map((r) => `
+    <div class="hrow" title="${esc(r.label)}: ${fmt.format(r.n)}">
+      <div class="hlabel">${esc(r.label)}</div>
+      <div class="htrack"><div class="hfill" style="width:${(r.n / max) * 100}%"></div></div>
+      <div class="hval">${fmt.format(r.n)}</div>
+    </div>`).join("");
+}
+
+function renderSentiment(pos, neu, neg) {
+  const el = $("#c-sentiment");
+  const tot = pos + neu + neg;
+  if (!tot) { el.innerHTML = `<div class="empty">No data</div>`; return; }
+  const parts = [["Positive", pos, "var(--pos)"], ["Neutral", neu, "var(--neu)"], ["Negative", neg, "var(--neg)"]];
+  const pct = (n) => Math.round((n / tot) * 100);
+  el.innerHTML = `
+    <div class="sent-bar">${parts.filter((p) => p[1]).map(([l, n, c]) => `<div style="flex:${n};background:${c}" data-tip="${l}: ${fmt.format(n)} (${pct(n)}%)"></div>`).join("")}</div>
+    <div class="legend">${parts.map(([l, n, c]) => `<span><i class="swatch" style="background:${c}"></i>${l} ${pct(n)}% <span class="muted">(${fmt.format(n)})</span></span>`).join("")}</div>`;
+  $$("[data-tip]", el).forEach((d) => {
+    d.addEventListener("mousemove", (e) => showTip(e, esc(d.dataset.tip)));
+    d.addEventListener("mouseleave", hideTip);
+  });
+}
+
+// Table views of the charts (accessible alternative to the visuals).
+$$("[data-table]").forEach((b) => b.addEventListener("click", () => {
+  const s = state.stats;
+  if (!s) return;
+  const daily = b.dataset.table === "daily";
+  const rows = daily ? fillDays(s.daily).map((d) => [d.day, d.n]) : s.by_source.map((r) => [sourceLabel(r.source), r.n]);
+  $("#table-body").innerHTML = `<table class="tbl"><thead><tr><th>${daily ? "Day" : "Source"}</th><th class="num">Mentions</th></tr></thead><tbody>${rows.map(([a, n]) => `<tr><td>${esc(a)}</td><td class="num">${fmt.format(n)}</td></tr>`).join("")}</tbody></table>`;
+  $("#table-dialog").showModal();
+}));
+
+const mentionQuery = (from, to) => sb.rpc("filtered_mentions", { f: filters() }, { count: "exact" })
+  .select("*, keywords(term)").order("ts", { ascending: false }).order("id", { ascending: false }).range(from, to);
+
+async function loadMentions(append) {
+  const { data: items, count } = must(await mentionQuery(state.offset, state.offset + state.pageSize - 1));
+  const list = $("#mentions");
+  const html = items.map(mentionHtml).join("");
+  list.innerHTML = append ? list.innerHTML + html : (html || `<li class="empty">No mentions match these filters.</li>`);
+  $("#m-count").textContent = `(${fmt.format(count ?? 0)})`;
+  $("#more").hidden = state.offset + items.length >= (count ?? 0);
+}
+
+function mentionHtml(m) {
+  const sent = m.sentiment_label !== "neutral" ? `<span class="pill ${m.sentiment_label}">${m.sentiment_label}</span>` : "";
+  const href = /^https?:\/\//.test(m.url) ? m.url : "#";
+  return `<li class="mention ${m.is_read ? "" : "unread"}" data-id="${m.id}">
+    <div>
+      <a class="m-title" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(m.title)}</a>
+      <div class="m-meta">
+        <span class="pill kw">${esc(m.keywords?.term)}</span>
+        <b>${esc(sourceLabel(m.source))}</b>
+        ${m.source_name && m.source_name !== sourceLabel(m.source) ? `<span>${esc(m.source_name)}</span>` : ""}
+        ${m.author ? `<span>${esc(m.author)}</span>` : ""}
+        <span title="${esc(m.ts)}">${timeAgo(m.ts)}</span>
+        ${sent}
+      </div>
+      ${m.snippet && m.snippet !== m.title ? `<p class="m-snippet">${esc(m.snippet)}</p>` : ""}
+    </div>
+    <div class="m-actions">
+      <button class="icon-btn star ${m.starred ? "on" : ""}" title="Star">${m.starred ? "★ Starred" : "☆ Star"}</button>
+      <button class="icon-btn read">${m.is_read ? "Mark unread" : "Mark read"}</button>
+    </div>
+  </li>`;
+}
+
+const setMention = async (id, patch) => must(await sb.from("mentions").update(patch).eq("id", id));
+
+$("#mentions").addEventListener("click", guard(async (e) => {
+  const li = e.target.closest(".mention");
+  if (!li) return;
+  const id = Number(li.dataset.id);
+  if (e.target.closest(".m-title") && li.classList.contains("unread")) {
+    li.classList.remove("unread");
+    $(".read", li).textContent = "Mark unread";
+    await setMention(id, { is_read: true });
+  } else if (e.target.closest(".star")) {
+    const btn = e.target.closest(".star");
+    const on = !btn.classList.contains("on");
+    await setMention(id, { starred: on });
+    btn.classList.toggle("on", on);
+    btn.textContent = on ? "★ Starred" : "☆ Star";
+  } else if (e.target.closest(".read")) {
+    const read = li.classList.contains("unread");
+    await setMention(id, { is_read: read });
+    li.classList.toggle("unread", !read);
+    e.target.textContent = read ? "Mark unread" : "Mark read";
+  }
+}));
+
+$("#more").addEventListener("click", guard(() => { state.offset += state.pageSize; return loadMentions(true); }));
+$("#mark-read").addEventListener("click", guard(async () => {
+  const n = must(await sb.rpc("mark_mentions_read", { f: filters() }));
+  toast(`${n} marked as read`);
+  await refreshDashboard();
+}));
+
+$("#export").addEventListener("click", guard(async () => {
+  const btn = $("#export");
+  btn.disabled = true;
+  btn.textContent = "Exporting…";
+  try {
+    const rows = [];
+    for (let from = 0; from < 20000; from += 1000) {
+      const { data } = must(await mentionQuery(from, from + 999));
+      rows.push(...data);
+      if (data.length < 1000) break;
+    }
+    const cols = ["ts", "keyword", "source", "source_name", "author", "title", "url", "snippet", "sentiment_label", "sentiment", "starred"];
+    const cell = (v) => {
+      let s = String(v ?? "");
+      if (/^[=+\-@]/.test(s)) s = "'" + s; // keep spreadsheet apps from evaluating formulas
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const csv = [cols.join(","), ...rows.map((m) => cols.map((c) =>
+      cell(c === "keyword" ? m.keywords?.term : c === "source" ? sourceLabel(m.source) : m[c])).join(","))].join("\r\n");
+    const a = Object.assign(document.createElement("a"), {
+      href: URL.createObjectURL(new Blob(["﻿" + csv], { type: "text/csv" })),
+      download: `mentions-${new Date().toISOString().slice(0, 10)}.csv`,
+    });
+    a.click();
+    URL.revokeObjectURL(a.href);
+    if (rows.length >= 20000) toast("Exported the newest 20,000 mentions");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Export CSV";
+  }
+}));
+
+["#f-keyword", "#f-source", "#f-sentiment", "#f-unread", "#f-starred"].forEach((s) => $(s).addEventListener("change", guard(refreshDashboard)));
+let qTimer;
+$("#f-q").addEventListener("input", () => { clearTimeout(qTimer); qTimer = setTimeout(guard(refreshDashboard), 300); });
+$$("#f-days button").forEach((b) => b.addEventListener("click", () => {
+  $$("#f-days button").forEach((x) => x.classList.toggle("on", x === b));
+  state.days = b.dataset.days;
+  guard(refreshDashboard)();
+}));
+window.addEventListener("resize", () => state.stats && renderDaily(state.stats.daily));
+
+function fillFilterOptions() {
+  const kwSel = $("#f-keyword"), srcSel = $("#f-source");
+  const kv = kwSel.value, sv = srcSel.value;
+  kwSel.innerHTML = `<option value="">All keywords</option>` + state.keywords.map((k) => `<option value="${k.id}">${esc(k.term)}</option>`).join("");
+  srcSel.innerHTML = `<option value="">All sources</option>` + state.sources.map((s) => `<option value="${esc(s.key)}">${esc(s.label)}</option>`).join("");
+  kwSel.value = kv; srcSel.value = sv;
+}
+
+// ------------------------------------------------------------------ keywords
+async function loadKeywords() {
+  state.keywords = must(await sb.from("keywords").select("*, mentions(count)").order("term"));
+  fillFilterOptions();
+  $("#kw-list").innerHTML = state.keywords.map((k) => `
+    <tr data-id="${k.id}">
+      <td><b>${esc(k.term)}</b></td>
+      <td><input class="kw-ex" value="${esc(k.exclude)}" placeholder="none" maxlength="1000" style="width:100%"></td>
+      <td class="num">${fmt.format(k.mentions?.[0]?.count ?? 0)}</td>
+      <td><label class="switch"><input type="checkbox" class="kw-on" ${k.enabled ? "checked" : ""}><span></span></label></td>
+      <td><button class="btn kw-run">Run</button> <button class="btn danger kw-del">Delete</button></td>
+    </tr>`).join("") || `<tr><td colspan="5" class="empty">No keywords yet. Add your first one above.</td></tr>`;
+}
+
+$("#kw-form").addEventListener("submit", guard(async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const term = f.get("term").trim();
+  if (term.length < 2) throw new Error("Keyword must be at least 2 characters");
+  must(await sb.from("keywords").insert({ term, exclude: f.get("exclude").trim() }));
+  e.target.reset();
+  await loadKeywords();
+  toast("Keyword added. Press Run to collect now.");
+}));
+
+$("#kw-list").addEventListener("change", guard(async (e) => {
+  const id = e.target.closest("tr")?.dataset.id;
+  if (!id) return;
+  if (e.target.classList.contains("kw-on")) must(await sb.from("keywords").update({ enabled: e.target.checked }).eq("id", id));
+  if (e.target.classList.contains("kw-ex")) {
+    must(await sb.from("keywords").update({ exclude: e.target.value.trim() }).eq("id", id));
+    toast("Exclusions saved");
+  }
+}));
+
+$("#kw-list").addEventListener("click", guard(async (e) => {
+  const tr = e.target.closest("tr");
+  if (!tr?.dataset.id) return;
+  if (e.target.classList.contains("kw-del")) {
+    if (!confirm(`Delete "${$("b", tr).textContent}" and all of its mentions?`)) return;
+    must(await sb.from("keywords").delete().eq("id", tr.dataset.id));
+    await loadKeywords();
+  } else if (e.target.classList.contains("kw-run")) {
+    await startRun(Number(tr.dataset.id));
+  }
+}));
+
+// ------------------------------------------------------------------ sources & feeds
+async function loadCatalogue() {
+  try {
+    state.sources = await invoke({ action: "sources" });
+  } catch (err) {
+    console.warn("Could not load channel catalogue from the collect function:", err.message);
+  }
+}
+
+async function loadSources() {
+  const [enabled, feeds] = await Promise.all([
+    sb.from("sources").select("key, enabled").then(must),
+    sb.from("feeds").select("*").order("name").then(must),
+    loadCatalogue(),
+  ]);
+  const on = new Map(enabled.map((r) => [r.key, r.enabled]));
+  fillFilterOptions();
+  $("#src-list").innerHTML = state.sources.map((s) => `
+    <div class="src">
+      <div><div class="cat">${esc(s.category)}</div><b>${esc(s.label)}</b>
+        ${s.configured ? "" : `<span class="pill warn" title="Set ${esc(s.missing.join(", "))}">needs key</span>`}</div>
+      <label class="switch"><input type="checkbox" data-src="${esc(s.key)}" ${on.get(s.key) ? "checked" : ""}><span></span></label>
+      <div class="desc">${esc(s.description)}</div>
+    </div>`).join("");
+  $("#feed-list").innerHTML = feeds.map((f) => `
+    <tr data-id="${f.id}">
+      <td>${esc(f.name)}</td>
+      <td class="url"><a href="${esc(f.url)}" target="_blank" rel="noopener noreferrer">${esc(f.url)}</a></td>
+      <td>${f.kind === "rss" ? "RSS feed" : "Web page"}</td>
+      <td><label class="switch"><input type="checkbox" class="feed-on" ${f.enabled ? "checked" : ""}><span></span></label></td>
+      <td><button class="btn danger feed-del">Delete</button></td>
+    </tr>`).join("") || `<tr><td colspan="5" class="empty">No custom websites or feeds yet.</td></tr>`;
+}
+
+$("#src-list").addEventListener("change", guard(async (e) => {
+  const key = e.target.dataset.src;
+  if (key) must(await sb.from("sources").update({ enabled: e.target.checked }).eq("key", key));
+}));
+
+$("#feed-form").addEventListener("submit", guard(async (e) => {
+  e.preventDefault();
+  const f = Object.fromEntries(new FormData(e.target));
+  if (!/^https?:\/\//.test(f.url)) throw new Error("URL must start with http:// or https://");
+  must(await sb.from("feeds").insert({ name: f.name.trim(), url: f.url.trim(), kind: f.kind }));
+  e.target.reset();
+  await loadSources();
+}));
+
+$("#feed-list").addEventListener("change", guard(async (e) => {
+  const id = e.target.closest("tr")?.dataset.id;
+  if (id && e.target.classList.contains("feed-on")) must(await sb.from("feeds").update({ enabled: e.target.checked }).eq("id", id));
+}));
+$("#feed-list").addEventListener("click", guard(async (e) => {
+  const tr = e.target.closest("tr");
+  if (tr?.dataset.id && e.target.classList.contains("feed-del") && confirm("Remove this feed?")) {
+    must(await sb.from("feeds").delete().eq("id", tr.dataset.id));
+    await loadSources();
+  }
+}));
+
+// ------------------------------------------------------------------ settings, members & runs
+async function loadSettings() {
+  const [settings, members] = await Promise.all([
+    sb.from("app_settings").select("*").eq("id", 1).single().then(must),
+    sb.from("members").select("*").order("created_at").then(must),
+    loadRuns(),
+  ]);
+  state.settings = settings;
+  const f = $("#settings-form");
+  for (const k of ["interval_minutes", "retention_days", "webhook_url", "allowed_email_domain"]) f.elements[k].value = settings[k];
+  $("#settings-fields").disabled = !isAdmin();
+  $$(".admin-only").forEach((el) => (el.hidden = !isAdmin()));
+  $(".admin-note").hidden = isAdmin();
+  $("#member-list").innerHTML = members.map((m) => `
+    <tr data-id="${m.user_id}">
+      <td>${esc(m.email)}${m.user_id === state.user.id ? ' <span class="muted">(you)</span>' : ""}</td>
+      <td>${esc(m.role)}</td><td>${new Date(m.created_at).toLocaleDateString()}</td>
+      <td>${isAdmin() && m.user_id !== state.user.id ? '<button class="btn danger member-del">Remove</button>' : ""}</td>
+    </tr>`).join("");
+  renderRuns();
+}
+
+$("#settings-form").addEventListener("submit", guard(async (e) => {
+  e.preventDefault();
+  const f = e.target.elements;
+  must(await sb.from("app_settings").update({
+    interval_minutes: Number(f.interval_minutes.value), retention_days: Number(f.retention_days.value),
+    webhook_url: f.webhook_url.value.trim(), allowed_email_domain: f.allowed_email_domain.value.trim().replace(/^@/, ""),
+    updated_at: new Date().toISOString(),
+  }).eq("id", 1));
+  state.settings = { ...state.settings, interval_minutes: Number(f.interval_minutes.value) };
+  $("#settings-msg").textContent = "Saved.";
+  setTimeout(() => ($("#settings-msg").textContent = ""), 2500);
+  renderRunStatus();
+}));
+
+$("#member-form").addEventListener("submit", guard(async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  must(await sb.rpc("add_member", { p_email: f.get("email"), p_role: f.get("role") }));
+  e.target.reset();
+  toast("Member saved");
+  await loadSettings();
+}));
+$("#member-list").addEventListener("click", guard(async (e) => {
+  const tr = e.target.closest("tr");
+  if (tr && e.target.classList.contains("member-del") && confirm("Remove this member's access?")) {
+    must(await sb.rpc("remove_member", { p_user_id: tr.dataset.id }));
+    await loadSettings();
+  }
+}));
+
+async function loadRuns() {
+  state.runs = must(await sb.from("runs").select("*").order("id", { ascending: false }).limit(20));
+  renderRunStatus();
+  if ($("#view-settings").classList.contains("active")) renderRuns();
+}
+
+function renderRuns() {
+  const cls = { ok: "ok", partial: "warn", failed: "err", interrupted: "err", running: "" };
+  $("#run-list").innerHTML = state.runs.map((r) => {
+    const details = Object.entries(r.summary || {}).map(([k, v]) =>
+      `${esc(k === "_run" ? "Run" : sourceLabel(k))}: ${v.new} new${v.errors.length ? ` <span class="pill err" title="${esc(v.errors.join("\n"))}">${esc(v.errors[0])}${v.errors.length > 1 ? ` +${v.errors.length - 1}` : ""}</span>` : ""}`).join(" · ");
+    return `<tr><td title="${esc(r.started_at)}">${new Date(r.started_at).toLocaleString()}</td><td>${esc(r.trigger)}</td>
+      <td><span class="pill ${cls[r.status] ?? ""}">${esc(r.status)}</span></td>
+      <td class="num">${fmt.format(r.new_mentions)}</td><td class="errs">${details}</td></tr>`;
+  }).join("") || `<tr><td colspan="5" class="empty">No runs yet.</td></tr>`;
+}
+
+let wasRunning = false;
+function renderRunStatus() {
+  const last = state.runs[0];
+  const running = last?.status === "running";
+  const btn = $("#run-now");
+  btn.disabled = running;
+  btn.textContent = running ? "Collecting…" : "Run now";
+  const interval = state.settings?.interval_minutes ?? 0;
+  let next = "auto-run off";
+  if (interval > 0) {
+    const at = last ? new Date(new Date(last.started_at).getTime() + interval * 60_000) : new Date();
+    next = at <= new Date() ? "next run within 5 min" : `next ~${at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+  }
+  $("#run-status").textContent = running ? "" :
+    [last ? `Last run ${timeAgo(last.started_at)}${last.new_mentions ? ` · ${last.new_mentions} new` : ""}` : "", next].filter(Boolean).join(" · ");
+  if (wasRunning && !running && last) {
+    toast(`Run finished: ${last.new_mentions} new mention(s)`);
+    refreshActiveView();
+  }
+  wasRunning = running;
+}
+
+function refreshActiveView() {
+  const v = $(".tab.active").dataset.view;
+  if (v === "dashboard") guard(refreshDashboard)();
+  else if (v === "keywords") guard(loadKeywords)();
+}
+
+async function startRun(keywordId) {
+  await invoke({ action: "run", ...(keywordId ? { keyword_id: keywordId } : {}) });
+  toast("Collection started…");
+  await loadRuns();
+}
+$("#run-now").addEventListener("click", guard(() => startRun()));
+
+// ------------------------------------------------------------------ boot
+async function boot() {
+  state.booted = true;
+  const [keywords, settings] = await Promise.all([
+    sb.from("keywords").select("id, term").order("term").then(must),
+    sb.from("app_settings").select("*").eq("id", 1).single().then(must),
+    loadCatalogue(),
+  ]);
+  state.keywords = keywords;
+  state.settings = settings;
+  fillFilterOptions();
+  await Promise.all([refreshDashboard(), loadRuns()]);
+  // Live run updates; the interval is a fallback in case the realtime socket drops.
+  sb.channel("runs").on("postgres_changes", { event: "*", schema: "public", table: "runs" }, () => guard(loadRuns)()).subscribe();
+  setInterval(guard(loadRuns), 20_000);
+}
+
+sb.auth.onAuthStateChange((_event, session) => { setTimeout(() => guard(onSession)(session), 0); });
