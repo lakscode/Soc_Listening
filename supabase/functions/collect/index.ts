@@ -4,6 +4,7 @@
 // Deployed with --no-verify-jwt because pg_cron authenticates with a shared secret instead of a JWT;
 // user requests are verified below.
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
+import { readBearer, safeEqual } from "../_shared/auth.ts";
 import { catalogue, type Ctx } from "../_shared/collectors.ts";
 import { errorDetails, type LogEntry, Logger } from "../_shared/log.ts";
 import { type MentionRow, runCollection, type Store } from "../_shared/runner.ts";
@@ -48,12 +49,6 @@ const CORS = {
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { ...CORS, "Content-Type": "application/json" } });
 
-function safeEqual(a: string, b: string): boolean {
-  if (!a || a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
-}
 
 function supabaseStore(db: SupabaseClient): Store {
   const must = <T>(r: { data: T; error: { message: string } | null }): T => {
@@ -132,12 +127,17 @@ async function handle(req: Request): Promise<Response> {
 
   let userEmail: string | undefined;
   if (!isCron) {
-    const jwt = (req.headers.get("Authorization") ?? "").replace(/^Bearers+/i, "");
-    if (!jwt) return json({ error: "Sign in required" }, 401);
-    const { data: auth, error: authError } = await db.auth.getUser(jwt);
+    const bearer = readBearer(req.headers.get("Authorization"));
+    if (bearer.kind === "missing") return json({ error: "Sign in required" }, 401);
+    if (bearer.kind === "not-a-user-token") {
+      // e.g. the publishable key, which supabase-js sends when it has no session: the sign-in never made it in.
+      console.warn(JSON.stringify({ level: "warn", source: "auth", message: "Request carried no user token", token_prefix: bearer.prefix }));
+      return json({ error: "The request didn't include your sign-in. Reload the page and try again." }, 401);
+    }
+    const { data: auth, error: authError } = await db.auth.getUser(bearer.token);
     if (!auth.user) {
       console.warn(JSON.stringify({ level: "warn", source: "auth", message: "Rejected request with an invalid or expired token", error: authError?.message }));
-      return json({ error: "Your session has expired. Sign in again." }, 401);
+      return json({ error: "Your session has expired. Sign in again.", reason: authError?.message }, 401);
     }
     userEmail = auth.user.email;
     const { data: member, error: memberError } = await db.from("members").select("user_id").eq("user_id", auth.user.id).maybeSingle();

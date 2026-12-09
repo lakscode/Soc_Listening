@@ -142,8 +142,12 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
       }
     };
 
+    // Rate-limited channels (GDELT) queue internally; in the shared pool their waiting calls would hold
+    // worker slots and stall every other channel, so they run in a lane of their own.
     const tasks: Array<() => Promise<void>> = [];
     const labels: string[] = [];
+    const serialTasks: Array<() => Promise<void>> = [];
+    const serialLabels: string[] = [];
     for (const col of active) {
       if (col.key === "web") {
         if (!keywords.length) continue;
@@ -162,9 +166,10 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
           });
         }
       } else {
+        const [lane, laneLabels] = col.serial ? [serialTasks, serialLabels] : [tasks, labels];
         for (const kw of keywords) {
-          labels.push(col.key);
-          tasks.push(async () => {
+          laneLabels.push(col.key);
+          lane.push(async () => {
             let items: Item[];
             try {
               items = await col.search(ctx, kw.term);
@@ -181,10 +186,14 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
 
     const deadline = Date.now() + (opts.budgetMs ?? 120_000);
     let skipped = 0;
-    await pool(tasks, opts.concurrency ?? 6, deadline, (i) => {
+    const skip = (lbls: string[]) => (i: number) => {
       skipped++;
-      record(labels[i], 0, "Skipped: run time budget reached");
-    });
+      record(lbls[i], 0, "Skipped: run time budget reached");
+    };
+    await Promise.all([
+      pool(tasks, opts.concurrency ?? 6, deadline, skip(labels)),
+      pool(serialTasks, 1, deadline, skip(serialLabels)),
+    ]);
     if (skipped) log.warn("run", `${skipped} search(es) skipped: run time budget reached`, { budget_ms: opts.budgetMs ?? 120_000 });
 
     const settings = await store.settings();

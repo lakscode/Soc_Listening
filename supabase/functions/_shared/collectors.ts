@@ -27,8 +27,13 @@ export interface Collector {
   category: "news" | "social" | "web";
   description: string;
   requires: string[]; // env var names
+  /** Public site the content comes from, and the address the collector actually queries. */
+  site: string;
+  endpoint: string;
   /** Unfiltered streams (feeds, hashtag timelines) are matched locally against the keyword. */
   filterLocally?: boolean;
+  /** Rate-limited APIs whose calls queue one after another; the runner gives them their own lane. */
+  serial?: boolean;
   search(ctx: Ctx, term: string): Promise<Item[]>;
 }
 
@@ -65,6 +70,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // ---------------------------------------------------------------- news
 const googleNews: Collector = {
   key: "google_news", label: "Google News", category: "news", requires: [],
+  site: "news.google.com", endpoint: "https://news.google.com/rss/search",
   description: "Google News search RSS. Free, no key.",
   async search(ctx, term) {
     const res = await get(ctx, `https://news.google.com/rss/search?${qs({ q: quoted(term), hl: "en-US", gl: "US", ceid: "US:en" })}`);
@@ -87,6 +93,7 @@ export function unwrapBing(link: string): string {
 
 const bingNews: Collector = {
   key: "bing_news", label: "Bing News", category: "news", requires: [],
+  site: "bing.com/news", endpoint: "https://www.bing.com/news/search?format=rss",
   description: "Bing News search RSS. Free, no key.",
   async search(ctx, term) {
     const res = await get(ctx, `https://www.bing.com/news/search?${qs({ q: quoted(term), format: "rss", qft: 'sortbydate="1"' })}`);
@@ -102,7 +109,8 @@ let gdeltChain: Promise<unknown> = Promise.resolve();
 let gdeltLast = 0;
 
 const gdelt: Collector = {
-  key: "gdelt", label: "GDELT (global news)", category: "news", requires: [],
+  key: "gdelt", label: "GDELT (global news)", category: "news", requires: [], serial: true,
+  site: "gdeltproject.org (worldwide online news)", endpoint: "https://api.gdeltproject.org/api/v2/doc/doc",
   description: "GDELT DOC 2.0: worldwide online news in 65 languages. Free, no key; rate-limited.",
   search(ctx, term) {
     const job = gdeltChain.then(async () => {
@@ -141,6 +149,7 @@ const gdelt: Collector = {
 
 const newsApi: Collector = {
   key: "newsapi", label: "NewsAPI", category: "news", requires: ["NEWSAPI_KEY"],
+  site: "newsapi.org (80,000+ news sources)", endpoint: "https://newsapi.org/v2/everything",
   description: "80,000+ news sources via newsapi.org. Needs NEWSAPI_KEY.",
   async search(ctx, term) {
     const res = await get(ctx, `https://newsapi.org/v2/everything?${qs({ q: quoted(term), sortBy: "publishedAt", pageSize: "50", language: "en" })}`,
@@ -166,6 +175,7 @@ async function cachedToken(key: string, mint: () => Promise<{ token: string; ttl
 
 const reddit: Collector = {
   key: "reddit", label: "Reddit", category: "social", requires: ["REDDIT_CLIENT_ID", "REDDIT_CLIENT_SECRET"],
+  site: "reddit.com", endpoint: "https://oauth.reddit.com/search",
   description: "Reddit site-wide search, newest first. Needs REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET (free app at reddit.com/prefs/apps).",
   async search(ctx, term) {
     const token = await cachedToken("reddit", async () => {
@@ -193,6 +203,7 @@ const reddit: Collector = {
 
 const hackerNews: Collector = {
   key: "hackernews", label: "Hacker News", category: "social", requires: [],
+  site: "news.ycombinator.com", endpoint: "https://hn.algolia.com/api/v1/search_by_date",
   description: "Stories and comments via the Algolia HN API. Free, no key.",
   async search(ctx, term) {
     const res = await get(ctx, `https://hn.algolia.com/api/v1/search_by_date?${qs({ query: quoted(term), tags: "(story,comment)", hitsPerPage: "50" })}`);
@@ -211,6 +222,7 @@ const hackerNews: Collector = {
 
 const mastodon: Collector = {
   key: "mastodon", label: "Mastodon", category: "social", requires: [],
+  site: "mastodon.social", endpoint: "https://mastodon.social/api/v1/timelines/tag/{tag}",
   description: "Public posts on MASTODON_INSTANCE (default mastodon.social). Hashtag timeline without a token; full-text search with MASTODON_TOKEN.",
   async search(ctx, term) {
     const base = (ctx.env.MASTODON_INSTANCE || "https://mastodon.social").replace(/\/+$/, "");
@@ -236,6 +248,7 @@ const mastodon: Collector = {
 
 const bluesky: Collector = {
   key: "bluesky", label: "Bluesky", category: "social", requires: ["BLUESKY_HANDLE", "BLUESKY_APP_PASSWORD"],
+  site: "bsky.app", endpoint: "https://bsky.social/xrpc/app.bsky.feed.searchPosts",
   description: "Bluesky post search. Needs BLUESKY_HANDLE and BLUESKY_APP_PASSWORD.",
   async search(ctx, term) {
     const token = await cachedToken("bluesky", async () => {
@@ -261,6 +274,7 @@ const bluesky: Collector = {
 
 const youtube: Collector = {
   key: "youtube", label: "YouTube", category: "social", requires: ["YOUTUBE_API_KEY"],
+  site: "youtube.com", endpoint: "https://www.googleapis.com/youtube/v3/search",
   description: "Newest matching videos via YouTube Data API v3. Needs YOUTUBE_API_KEY.",
   async search(ctx, term) {
     const res = await get(ctx, `https://www.googleapis.com/youtube/v3/search?${qs({
@@ -276,6 +290,7 @@ const youtube: Collector = {
 
 const x: Collector = {
   key: "x", label: "X (Twitter)", category: "social", requires: ["X_BEARER_TOKEN"],
+  site: "x.com", endpoint: "https://api.twitter.com/2/tweets/search/recent",
   description: "Recent posts via X API v2 recent search. Needs X_BEARER_TOKEN (paid tier).",
   async search(ctx, term) {
     const res = await get(ctx, `https://api.twitter.com/2/tweets/search/recent?${qs({
@@ -329,6 +344,7 @@ export async function matchFeed(feed: Feed, body: string, term: string): Promise
 
 const websites: Collector = {
   key: "web", label: "Websites & RSS feeds", category: "web", requires: [], filterLocally: true,
+  site: "Your own list (Sources tab)", endpoint: "Each feed or page URL you add",
   description: "Your own list of sites and feeds (Sources tab), matched locally.",
   search: () => Promise.resolve([]), // handled by the runner via downloadFeed/matchFeed
 };
@@ -340,9 +356,19 @@ export const BY_KEY = new Map(COLLECTORS.map((c) => [c.key, c]));
 
 export const missingConfig = (c: Collector, env: Env) => c.requires.filter((name) => !env[name]);
 
+/** Mastodon queries whichever instance is configured, so its site and endpoint depend on the env. */
+function siteFor(c: Collector, env: Env): { site: string; endpoint: string } {
+  if (c.key !== "mastodon") return { site: c.site, endpoint: c.endpoint };
+  const base = (env.MASTODON_INSTANCE || "https://mastodon.social").replace(/\/+$/, "");
+  return {
+    site: base.replace(/^https?:\/\//, ""),
+    endpoint: env.MASTODON_TOKEN ? `${base}/api/v2/search` : `${base}/api/v1/timelines/tag/{tag}`,
+  };
+}
+
 export function catalogue(env: Env) {
   return COLLECTORS.map((c) => ({
-    key: c.key, label: c.label, category: c.category, description: c.description,
+    key: c.key, label: c.label, category: c.category, description: c.description, ...siteFor(c, env),
     configured: missingConfig(c, env).length === 0, missing: missingConfig(c, env),
   }));
 }

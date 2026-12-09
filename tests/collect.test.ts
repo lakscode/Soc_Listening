@@ -200,3 +200,27 @@ test("a failing insert is logged as an error without aborting the run", async ()
   }
   assert.ok(saved.some((e) => e.level === "error" && /Could not save mentions for "REstack"/.test(e.message)));
 });
+
+test("catalogue lists the site and queried address for every channel", () => {
+  const cat = catalogue({});
+  for (const c of cat) {
+    assert.ok(c.site, `${c.key} has a site`);
+    assert.ok(c.endpoint, `${c.key} has an endpoint`);
+  }
+  assert.equal(cat.find((c) => c.key === "google_news")!.endpoint, "https://news.google.com/rss/search");
+  const masto = catalogue({ MASTODON_INSTANCE: "https://fosstodon.org/", MASTODON_TOKEN: "t" }).find((c) => c.key === "mastodon")!;
+  assert.equal(masto.site, "fosstodon.org");
+  assert.equal(masto.endpoint, "https://fosstodon.org/api/v2/search");
+});
+
+test("readBearer strips the Bearer prefix and recognises user JWTs", async () => {
+  const { readBearer, safeEqual } = await import("../supabase/functions/_shared/auth.ts");
+  assert.deepEqual(readBearer("Bearer aaa.bbb.ccc"), { kind: "jwt", token: "aaa.bbb.ccc" });
+  assert.deepEqual(readBearer("bearer   aaa.bbb.ccc "), { kind: "jwt", token: "aaa.bbb.ccc" });
+  assert.equal(readBearer("Bearer sb_publishable_xyz").kind, "not-a-user-token");
+  assert.equal(readBearer("").kind, "missing");
+  assert.equal(readBearer(null).kind, "missing");
+  assert.ok(safeEqual("secret", "secret"));
+  assert.ok(!safeEqual("secret", "secreT"));
+  assert.ok(!safeEqual("", ""));
+});

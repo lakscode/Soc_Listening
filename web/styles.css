@@ -215,3 +215,10 @@ fieldset { border: 0; padding: 0; margin: 0; display: contents; }
 .pill.lvl-warn { background: var(--warn-bg); color: var(--warn-ink); }
 .pill.lvl-error { background: var(--err-bg); color: var(--err-ink); }
 .actions select, .actions input { padding: 6px 9px; }
+
+/* ---------- sites we collect from ---------- */
+.tbl.sites td { font-size: 13px; }
+.tbl.sites td.url { max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tbl.sites code { font-size: 11px; }
+.tbl.sites tr.group td { background: var(--bg); padding-top: 12px; }
+.small { font-size: 11px; }

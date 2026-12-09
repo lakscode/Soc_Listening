@@ -205,6 +205,12 @@
       </form>
     </div>
     <div class="card">
+      <div class="card-head"><h3>Sites we collect from</h3><button class="link" id="sites-manage">Manage on the Sources tab</button></div>
+      <p class="muted">Every site and service the collector checks for your keywords, the address it queries, and how each did in the last run.</p>
+      <table class="tbl sites"><thead><tr><th>Channel</th><th>Site</th><th>Address queried</th><th>Status</th><th class="num">Mentions</th><th>Last run</th></tr></thead>
+        <tbody id="site-list"></tbody></table>
+    </div>
+    <div class="card">
       <h3>Team members</h3>
       <form id="member-form" class="row-form admin-only">
         <input name="email" type="email" placeholder="Email of someone who has signed up" required>

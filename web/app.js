@@ -28,15 +28,45 @@ if (publicKey.startsWith("sb_secret_") || jwtRole(publicKey) === "service_role")
 if (!publicKey.startsWith("sb_publishable_")) {
   console.warn("Using a legacy anon key. Switch web/config.js to a publishable key (sb_publishable_…) before legacy keys are retired.");
 }
-const sb = createClient(cfg.supabaseUrl, publicKey);
+// The signed-in user's access token, kept current from auth events (see onAuthStateChange at the bottom).
+let currentToken = null;
+
+/**
+ * Safety net for supabase-js: right after sign-in, many parallel requests can race the auth lock and a few
+ * go out with only the publishable key, so Postgres sees them as the anonymous role and refuses them
+ * ("permission denied … GRANT … TO anon"). If we hold a user token and a database/function request lacks
+ * one, attach it. Auth endpoints are left alone.
+ */
+async function authFetch(input, init = {}) {
+  const url = typeof input === "string" ? input : input.url;
+  if (currentToken && url.startsWith(cfg.supabaseUrl) && !url.includes("/auth/v1/")) {
+    const headers = new Headers(init.headers ?? (input instanceof Request ? input.headers : undefined));
+    const sent = (headers.get("Authorization") ?? "").replace(/^Bearer\s+/i, "");
+    if (jwtRole(sent) !== "authenticated") {
+      console.warn("[SocListening] Request was missing the sign-in token; attaching it:", url.split("?")[0]);
+      headers.set("Authorization", `Bearer ${currentToken}`);
+      init = { ...init, headers };
+    }
+  }
+  return fetch(input, init);
+}
+
+const sb = createClient(cfg.supabaseUrl, publicKey, { global: { fetch: authFetch } });
 
 // Shown until the collect function answers with the live catalogue (which also says what's configured).
 const FALLBACK_SOURCES = [
-  ["google_news", "Google News", "news"], ["bing_news", "Bing News", "news"], ["gdelt", "GDELT (global news)", "news"],
-  ["newsapi", "NewsAPI", "news"], ["reddit", "Reddit", "social"], ["hackernews", "Hacker News", "social"],
-  ["mastodon", "Mastodon", "social"], ["bluesky", "Bluesky", "social"], ["youtube", "YouTube", "social"],
-  ["x", "X (Twitter)", "social"], ["web", "Websites & RSS feeds", "web"],
-].map(([key, label, category]) => ({ key, label, category, description: "", configured: true, missing: [] }));
+  ["google_news", "Google News", "news", "news.google.com", "https://news.google.com/rss/search"],
+  ["bing_news", "Bing News", "news", "bing.com/news", "https://www.bing.com/news/search?format=rss"],
+  ["gdelt", "GDELT (global news)", "news", "gdeltproject.org (worldwide online news)", "https://api.gdeltproject.org/api/v2/doc/doc"],
+  ["newsapi", "NewsAPI", "news", "newsapi.org (80,000+ news sources)", "https://newsapi.org/v2/everything"],
+  ["reddit", "Reddit", "social", "reddit.com", "https://oauth.reddit.com/search"],
+  ["hackernews", "Hacker News", "social", "news.ycombinator.com", "https://hn.algolia.com/api/v1/search_by_date"],
+  ["mastodon", "Mastodon", "social", "mastodon.social", "https://mastodon.social/api/v1/timelines/tag/{tag}"],
+  ["bluesky", "Bluesky", "social", "bsky.app", "https://bsky.social/xrpc/app.bsky.feed.searchPosts"],
+  ["youtube", "YouTube", "social", "youtube.com", "https://www.googleapis.com/youtube/v3/search"],
+  ["x", "X (Twitter)", "social", "x.com", "https://api.twitter.com/2/tweets/search/recent"],
+  ["web", "Websites & RSS feeds", "web", "Your own list (Sources tab)", "Each feed or page URL you add"],
+].map(([key, label, category, site, endpoint]) => ({ key, label, category, site, endpoint, description: "", configured: true, missing: [] }));
 
 // ------------------------------------------------------------------ helpers
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -60,14 +90,21 @@ const FRIENDLY = {
 
 function must({ data, error, count, status }) {
   if (error) {
-    const msg = FRIENDLY[error.code] ?? error.message ?? "Database request failed";
+    // 401 + 42501 means the request reached Postgres as the anonymous role: a sign-in problem, not a permissions one.
+    const msg = status === 401 && error.code === "42501"
+      ? "The request reached the database without your sign-in. Reload the page; if it keeps happening, sign out and sign in again."
+      : FRIENDLY[error.code] ?? error.message ?? "Database request failed";
     throw new AppError(msg, { code: error.code, message: error.message, details: error.details, hint: error.hint, status });
   }
   return count !== undefined && count !== null ? { data, count } : data;
 }
 
 async function invoke(body) {
-  const { data, error } = await sb.functions.invoke("collect", { body });
+  // Always send the user's token explicitly. getSession() also refreshes it if it is about to expire.
+  const { data: auth } = await sb.auth.getSession();
+  const token = auth.session?.access_token ?? currentToken;
+  if (!token) throw new AppError("You're signed out. Sign in again to continue.", { function: "collect", action: body.action });
+  const { data, error } = await sb.functions.invoke("collect", { body, headers: { Authorization: `Bearer ${token}` } });
   if (!error) return data;
   if (error.name === "FunctionsFetchError") {
     throw new AppError("Couldn't reach the collect Edge Function. Check that it is deployed (npm run functions:deploy) and that you are online.",
@@ -574,6 +611,7 @@ async function loadSettings() {
     sb.from("members").select("*").order("created_at").then(must),
     loadRuns(),
   ]);
+  renderSites().catch((err) => showError(err, "load the list of sites"));
   state.settings = settings;
   const f = $("#settings-form");
   for (const k of ["interval_minutes", "retention_days", "webhook_url", "allowed_email_domain"]) f.elements[k].value = settings[k];
@@ -602,6 +640,66 @@ $("#settings-form").addEventListener("submit", guard(async (e) => {
   setTimeout(() => ($("#settings-msg").textContent = ""), 2500);
   renderRunStatus();
 }, "save settings"));
+
+// ------------------------------------------------------------------ sites we collect from
+async function renderSites() {
+  const [enabled, feeds, stats] = await Promise.all([
+    sb.from("sources").select("key, enabled").then(must),
+    sb.from("feeds").select("*").order("name").then(must),
+    sb.rpc("mention_stats", { f: {} }).then(must),
+    state.sources === FALLBACK_SOURCES ? loadCatalogue() : null,
+  ]);
+  const on = new Map(enabled.map((r) => [r.key, r.enabled]));
+  const counts = new Map(stats.by_source.map((r) => [r.source, r.n]));
+  const lastRun = state.runs.find((r) => r.status !== "running");
+
+  // Mentions per custom feed: web mentions carry the feed's name as source_name.
+  const feedCounts = await Promise.all(feeds.map((f) =>
+    sb.from("mentions").select("id", { count: "exact", head: true }).eq("source", "web").eq("source_name", f.name)
+      .then(({ count, error }) => (error ? null : count))));
+
+  const status = (isOn, configured, missing) =>
+    !isOn ? `<span class="pill">Off</span>`
+    : !configured ? `<span class="pill warn" title="Set ${esc(missing.join(", "))}">On · needs key</span>`
+    : `<span class="pill ok">On</span>`;
+  const runCell = (key, feedName) => {
+    if (!lastRun) return `<span class="muted">No runs yet</span>`;
+    const s = lastRun.summary?.[key];
+    if (!s) return `<span class="muted">Not checked</span>`;
+    const errs = feedName ? s.errors.filter((e) => e.startsWith(`${feedName}:`)) : s.errors;
+    if (errs.length) return `<span class="pill err" title="${esc(errs.join("\n"))}">${esc(errs[0])}</span>`;
+    return feedName ? `<span class="muted">OK</span>` : `${fmt.format(s.new)} new`;
+  };
+  const link = (url) => /^https?:\/\//.test(url) && !url.includes("{")
+    ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>` : `<code>${esc(url)}</code>`;
+
+  const rows = state.sources.filter((s) => s.key !== "web").map((s) => `
+    <tr>
+      <td><b>${esc(s.label)}</b><div class="muted small">${esc(s.category)}</div></td>
+      <td>${esc(s.site ?? "")}</td>
+      <td class="url">${s.endpoint ? `<code>${esc(s.endpoint)}</code>` : ""}</td>
+      <td>${status(on.get(s.key), s.configured, s.missing ?? [])}</td>
+      <td class="num">${fmt.format(counts.get(s.key) ?? 0)}</td>
+      <td>${runCell(s.key)}</td>
+    </tr>`);
+
+  const webOn = on.get("web");
+  rows.push(`<tr class="group"><td colspan="6"><b>Your websites &amp; RSS feeds</b>
+    ${webOn ? "" : ' <span class="pill">Websites &amp; RSS channel is off</span>'}</td></tr>`);
+  rows.push(...(feeds.length ? feeds.map((f, i) => `
+    <tr>
+      <td><b>${esc(f.name)}</b><div class="muted small">${f.kind === "rss" ? "RSS / Atom feed" : "Web page"}</div></td>
+      <td>${esc(new URL(f.url).hostname)}</td>
+      <td class="url">${link(f.url)}</td>
+      <td>${status(f.enabled && webOn, true, [])}</td>
+      <td class="num">${feedCounts[i] == null ? "–" : fmt.format(feedCounts[i])}</td>
+      <td>${f.enabled && webOn ? runCell("web", f.name) : '<span class="muted">Not checked</span>'}</td>
+    </tr>`) : [`<tr><td colspan="6" class="muted">None yet. Add sites and feeds on the Sources tab.</td></tr>`]));
+
+  $("#site-list").innerHTML = rows.join("");
+}
+
+$("#sites-manage").addEventListener("click", () => $$(".tab").find((t) => t.dataset.view === "sources").click());
 
 $("#member-form").addEventListener("submit", guard(async (e) => {
   e.preventDefault();
@@ -770,4 +868,7 @@ async function boot() {
   setInterval(guard(loadRuns, "refresh run status"), 20_000);
 }
 
-sb.auth.onAuthStateChange((_event, session) => { setTimeout(() => guard(onSession, "load your workspace")(session), 0); });
+sb.auth.onAuthStateChange((_event, session) => {
+  currentToken = session?.access_token ?? null; // synchronous, so authFetch has it before any reload work starts
+  setTimeout(() => guard(onSession, "load your workspace")(session), 0);
+});
