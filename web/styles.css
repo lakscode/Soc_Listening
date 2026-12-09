@@ -41,6 +41,8 @@
 }
 
 * { box-sizing: border-box; }
+/* The hidden attribute must always win over component display rules (flex/grid below would otherwise show it). */
+[hidden] { display: none !important; }
 body { margin: 0; font-family: var(--font); background: var(--bg); color: var(--text-primary); font-size: 14px; }
 button, input, select { font: inherit; color: inherit; }
 a { color: var(--brand); }

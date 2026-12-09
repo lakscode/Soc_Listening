@@ -199,7 +199,16 @@ async function onSession(session) {
   }
   if (state.user?.id === session.user.id && state.booted) return; // token refresh
   state.user = session.user;
-  const { data: me } = await sb.from("members").select("role").eq("user_id", session.user.id).maybeSingle();
+  let { data: me } = await sb.from("members").select("role").eq("user_id", session.user.id).maybeSingle();
+  if (!me) {
+    // No team yet (e.g. accounts created before the database was set up): the first person in becomes admin.
+    const { data: claimed, error } = await sb.rpc("claim_first_admin");
+    if (error) console.warn("[SocListening] claim_first_admin failed:", error.message);
+    if (claimed) {
+      toast("You're the first member, so you've been made admin.");
+      ({ data: me } = await sb.from("members").select("role").eq("user_id", session.user.id).maybeSingle());
+    }
+  }
   if (!me) {
     $("#pending-email").textContent = session.user.email;
     show("screen-pending");
