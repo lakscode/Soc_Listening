@@ -3,6 +3,7 @@
 import {
   BY_KEY, COLLECTORS, downloadFeed, type Collector, type Ctx, type Feed, type Item, matchFeed, missingConfig,
 } from "./collectors.ts";
+import { errorDetails, Logger } from "./log.ts";
 import { containsTerm, isExcluded, parseExcludes, sentiment } from "./text.ts";
 
 export interface Keyword {
@@ -97,9 +98,12 @@ export interface RunOptions {
   keywordId?: number | null;
   budgetMs?: number;
   concurrency?: number;
+  log?: Logger;
 }
 
 export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
+  const log = (opts.log ?? new Logger()).withRun(opts.runId);
+  const started = Date.now();
   const summary: Summary = {};
   const newRows: MentionRow[] = [];
   const keywordTerms = new Map<number, string>();
@@ -114,11 +118,28 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
     const [keywords, enabled] = await Promise.all([store.keywords(opts.keywordId), store.enabledSources()]);
     keywords.forEach((k) => keywordTerms.set(k.id, k.term));
     const active = COLLECTORS.filter((c) => enabled.has(c.key) && missingConfig(c, ctx.env).length === 0);
+    const unconfigured = COLLECTORS.filter((c) => enabled.has(c.key) && missingConfig(c, ctx.env).length > 0);
+    log.info("run", `Run started: ${keywords.length} keyword(s), ${active.length} channel(s)`, {
+      keywords: keywords.map((k) => k.term), channels: active.map((c) => c.key),
+    });
+    if (unconfigured.length) {
+      log.info("run", "Skipping enabled channels that have no credentials", {
+        channels: unconfigured.map((c) => ({ key: c.key, missing: missingConfig(c, ctx.env) })),
+      });
+    }
+    if (!keywords.length) log.warn("run", "No enabled keywords: nothing to collect");
 
-    const store_ = async (kw: Keyword, col: Collector, items: Item[]) => {
-      const added = await store.insertMentions(toRows(kw, col.key, items, col.filterLocally ?? false));
-      newRows.push(...added);
-      record(col.key, added.length);
+    const store_ = async (kw: Keyword, col: Collector, items: Item[], label = col.key) => {
+      const rows = toRows(kw, col.key, items, col.filterLocally ?? false);
+      try {
+        const added = await store.insertMentions(rows);
+        newRows.push(...added);
+        record(col.key, added.length);
+        log.debug(label, `${items.length} result(s), ${rows.length} kept, ${added.length} new`, { keyword: kw.term });
+      } catch (err) {
+        record(col.key, 0, `Saving failed: ${errMessage(err)}`);
+        log.error(label, `Could not save mentions for "${kw.term}"`, { keyword: kw.term, rows: rows.length, ...errorDetails(err) });
+      }
     };
 
     const tasks: Array<() => Promise<void>> = [];
@@ -134,9 +155,10 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
               body = await downloadFeed(ctx, feed);
             } catch (err) {
               record("web", 0, `${feed.name}: ${errMessage(err)}`);
+              log.warn("web", `Could not download "${feed.name}"`, { feed: feed.url, ...errorDetails(err) });
               return;
             }
-            for (const kw of keywords) await store_(kw, col, await matchFeed(feed, body, kw.term));
+            for (const kw of keywords) await store_(kw, col, await matchFeed(feed, body, kw.term), `web:${feed.name}`);
           });
         }
       } else {
@@ -148,6 +170,7 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
               items = await col.search(ctx, kw.term);
             } catch (err) {
               record(col.key, 0, errMessage(err)); // one failing source must not stop the run
+              log.warn(col.key, `Search failed for "${kw.term}": ${errMessage(err)}`, { keyword: kw.term, ...errorDetails(err) });
               return;
             }
             await store_(kw, col, items);
@@ -157,11 +180,16 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
     }
 
     const deadline = Date.now() + (opts.budgetMs ?? 120_000);
-    await pool(tasks, opts.concurrency ?? 6, deadline, (i) => record(labels[i], 0, "Skipped: run time budget reached"));
+    let skipped = 0;
+    await pool(tasks, opts.concurrency ?? 6, deadline, (i) => {
+      skipped++;
+      record(labels[i], 0, "Skipped: run time budget reached");
+    });
+    if (skipped) log.warn("run", `${skipped} search(es) skipped: run time budget reached`, { budget_ms: opts.budgetMs ?? 120_000 });
 
     const settings = await store.settings();
     await store.purgeOlderThan(settings.retention_days);
-    if (newRows.length && settings.webhook_url) await notify(ctx, settings.webhook_url, newRows, keywordTerms);
+    if (newRows.length && settings.webhook_url) await notify(ctx, settings.webhook_url, newRows, keywordTerms, log);
 
     const sources = Object.values(summary);
     const failed = sources.filter((s) => s.errors.length && !s.new).length;
@@ -169,24 +197,35 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
   } catch (err) {
     status = "failed";
     summary._run = { new: 0, errors: [errMessage(err)] };
+    log.error("run", `Run failed: ${errMessage(err)}`, errorDetails(err));
   }
-  await store.finishRun(opts.runId, status, newRows.length, summary);
+  const finish = { status, new_mentions: newRows.length, duration_ms: Date.now() - started };
+  if (status === "ok") log.info("run", `Run finished: ${newRows.length} new mention(s)`, { ...finish, summary });
+  else log.warn("run", `Run finished with status ${status}: ${newRows.length} new mention(s)`, { ...finish, summary });
+  try {
+    await store.finishRun(opts.runId, status, newRows.length, summary);
+  } catch (err) {
+    log.error("run", "Could not record run result", errorDetails(err));
+  }
+  await log.flush();
   return { status, newMentions: newRows.length, summary };
 }
 
 /** Slack / Teams compatible {"text": …} message summarising new mentions. */
-async function notify(ctx: Ctx, url: string, rows: MentionRow[], terms: Map<number, string>) {
+async function notify(ctx: Ctx, url: string, rows: MentionRow[], terms: Map<number, string>, log: Logger) {
   const lines = [`*${rows.length} new mention(s)* from REstack Social Listening`];
   for (const r of rows.slice(0, 10)) {
     lines.push(`• [${terms.get(r.keyword_id) ?? ""}] ${BY_KEY.get(r.source)?.label ?? r.source}: ${r.title.slice(0, 140)} <${r.url}>`);
   }
   if (rows.length > 10) lines.push(`…and ${rows.length - 10} more`);
   try {
-    await ctx.fetch(url, {
+    const res = await ctx.fetch(url, {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text: lines.join("\n") }), signal: AbortSignal.timeout(15_000),
     });
+    if (!res.ok) log.warn("webhook", `Alert webhook answered HTTP ${res.status}`, { status: res.status });
+    else log.info("webhook", `Alert sent for ${rows.length} new mention(s)`);
   } catch (err) {
-    console.warn("Webhook failed:", errMessage(err));
+    log.warn("webhook", `Alert webhook failed: ${errMessage(err)}`, errorDetails(err));
   }
 }

@@ -191,3 +191,25 @@ dialog .tbl { margin-bottom: 14px; }
 .admin-only[hidden] { display: none !important; }
 fieldset[disabled] { opacity: .7; }
 fieldset { border: 0; padding: 0; margin: 0; display: contents; }
+
+/* ---------- errors & logs ---------- */
+.error-banner { position: sticky; top: 0; z-index: 40; display: flex; gap: 12px; align-items: flex-start; background: var(--err-bg); color: var(--err-ink); border-bottom: 1px solid currentColor; padding: 12px 24px; }
+.error-banner .error-body { flex: 1; min-width: 0; }
+.error-banner #error-text { margin-top: 2px; color: var(--text-primary); }
+.error-banner details { margin-top: 6px; font-size: 12px; }
+.error-banner pre { white-space: pre-wrap; word-break: break-word; background: var(--surface-1); color: var(--text-primary); padding: 8px; border-radius: 6px; max-height: 220px; overflow: auto; }
+.error-close { background: none; border: 0; font-size: 22px; line-height: 1; cursor: pointer; color: inherit; }
+.inline-error { background: var(--err-bg); color: var(--err-ink); padding: 10px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; }
+.run-alert { background: var(--warn-bg); color: var(--warn-ink); padding: 12px 16px; border-radius: 10px; margin-bottom: 16px; display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+.run-alert.err { background: var(--err-bg); color: var(--err-ink); }
+.run-alert .link { font-size: 13px; color: inherit; text-decoration: underline; }
+.tbl.logs td { font-size: 13px; }
+.tbl.logs tr.log-row { cursor: pointer; }
+.tbl.logs tr.log-row:hover td { background: var(--grid); }
+.tbl.logs tr.log-details td { background: var(--bg); }
+.tbl.logs pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; }
+.tbl.logs td.when { white-space: nowrap; color: var(--text-secondary); }
+.pill.lvl-info { background: var(--grid); }
+.pill.lvl-warn { background: var(--warn-bg); color: var(--warn-ink); }
+.pill.lvl-error { background: var(--err-bg); color: var(--err-ink); }
+.actions select, .actions input { padding: 6px 9px; }

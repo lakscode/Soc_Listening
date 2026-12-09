@@ -5,6 +5,7 @@
 // user requests are verified below.
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
 import { catalogue, type Ctx } from "../_shared/collectors.ts";
+import { errorDetails, type LogEntry, Logger } from "../_shared/log.ts";
 import { type MentionRow, runCollection, type Store } from "../_shared/runner.ts";
 
 declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void };
@@ -34,7 +35,7 @@ function secretKey(): string {
   }
   throw new Error("No secret API key available: create one under Project Settings > API Keys");
 }
-const SERVICE_KEY = secretKey();
+
 const CRON_SECRET = Deno.env.get("CRON_SECRET") ?? "";
 const BUDGET_MS = Number(Deno.env.get("RUN_BUDGET_SECONDS") ?? "120") * 1000;
 
@@ -82,6 +83,8 @@ function supabaseStore(db: SupabaseClient): Store {
       return must(await db.from("app_settings").select("retention_days, webhook_url").eq("id", 1).single());
     },
     async purgeOlderThan(days) {
+      const logCutoff = new Date(Date.now() - 30 * 86_400_000).toISOString();
+      must(await db.from("logs").delete().lt("created_at", logCutoff));
       if (days <= 0) return;
       const cutoff = new Date(Date.now() - days * 86_400_000).toISOString();
       must(await db.from("mentions").delete().eq("starred", false).lt("fetched_at", cutoff));
@@ -106,44 +109,85 @@ async function isDue(db: SupabaseClient): Promise<boolean> {
   return !last || Date.now() - new Date(last.started_at).getTime() >= interval * 60_000 - 30_000;
 }
 
-Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
-  if (req.method !== "POST") return json({ error: "Method not allowed" }, 405);
+function logSink(db: SupabaseClient) {
+  return async (entries: LogEntry[]) => {
+    const { error } = await db.from("logs").insert(entries);
+    if (error) throw new Error(error.message);
+  };
+}
 
+async function handle(req: Request): Promise<Response> {
   const body = await req.json().catch(() => ({}));
-  const db = createClient(SUPABASE_URL, SERVICE_KEY, { auth: { persistSession: false, autoRefreshToken: false } });
+  const db = createClient(SUPABASE_URL, secretKey(), { auth: { persistSession: false, autoRefreshToken: false } });
+  const log = new Logger(null, logSink(db));
   const isCron = safeEqual(req.headers.get("x-cron-secret") ?? "", CRON_SECRET);
+  const action = body.action ?? "run";
 
+  // A request that sends x-cron-secret but doesn't match is probably a misconfigured vault secret.
+  if (req.headers.get("x-cron-secret") && !isCron) {
+    log.error("auth", "Cron call rejected: x-cron-secret does not match CRON_SECRET. Check supabase/setup/vault.sql and the function secrets.");
+    await log.flush();
+    return json({ error: "Invalid cron secret" }, 401);
+  }
+
+  let userEmail: string | undefined;
   if (!isCron) {
-    const jwt = (req.headers.get("Authorization") ?? "").replace(/^Bearer\s+/i, "");
-    const { data: auth } = jwt ? await db.auth.getUser(jwt) : { data: { user: null } };
-    if (!auth.user) return json({ error: "Sign in required" }, 401);
-    const { data: member } = await db.from("members").select("user_id").eq("user_id", auth.user.id).maybeSingle();
-    if (!member) return json({ error: "Your account has not been given access yet" }, 403);
+    const jwt = (req.headers.get("Authorization") ?? "").replace(/^Bearers+/i, "");
+    if (!jwt) return json({ error: "Sign in required" }, 401);
+    const { data: auth, error: authError } = await db.auth.getUser(jwt);
+    if (!auth.user) {
+      console.warn(JSON.stringify({ level: "warn", source: "auth", message: "Rejected request with an invalid or expired token", error: authError?.message }));
+      return json({ error: "Your session has expired. Sign in again." }, 401);
+    }
+    userEmail = auth.user.email;
+    const { data: member, error: memberError } = await db.from("members").select("user_id").eq("user_id", auth.user.id).maybeSingle();
+    if (memberError) throw new Error(`Could not check membership: ${memberError.message}`);
+    if (!member) {
+      log.warn("auth", `Request from non-member ${userEmail} refused`, { action });
+      await log.flush();
+      return json({ error: "Your account has not been given access yet" }, 403);
+    }
   }
 
   const env = Deno.env.toObject();
-  const action = body.action ?? "run";
-
   if (action === "sources") return json(catalogue(env));
-  if (action !== "run") return json({ error: "Unknown action" }, 400);
+  if (action !== "run") return json({ error: `Unknown action "${action}"` }, 400);
 
-  if (isCron && !(await isDue(db))) return json({ skipped: "not due" });
+  if (isCron && !(await isDue(db))) {
+    log.debug("cron", "Scheduled check: no run due");
+    return json({ skipped: "not due" });
+  }
 
   // Runs abandoned by a function instance that hit its time limit.
-  await db.from("runs").update({ status: "interrupted", finished_at: new Date().toISOString() })
-    .eq("status", "running").lt("started_at", new Date(Date.now() - 15 * 60_000).toISOString());
+  const { data: stale } = await db.from("runs").update({ status: "interrupted", finished_at: new Date().toISOString() })
+    .eq("status", "running").lt("started_at", new Date(Date.now() - 15 * 60_000).toISOString()).select("id");
+  for (const r of stale ?? []) log.warn("run", "Run marked interrupted: it never finished (time limit reached?)", { interrupted_run: r.id });
 
   const keywordId = Number.isInteger(body.keyword_id) ? body.keyword_id : null;
   const { data: run, error } = await db.from("runs")
     .insert({ trigger: isCron ? "cron" : "manual", keyword_id: keywordId })
     .select("id").single();
   if (error) {
+    await log.flush();
     // 23505: the partial unique index allows only one run in progress.
-    return error.code === "23505" ? json({ error: "A collection run is already in progress" }, 409) : json({ error: error.message }, 500);
+    if (error.code === "23505") return json({ error: "A collection run is already in progress" }, 409);
+    throw new Error(`Could not start a run: ${error.message}`);
   }
 
+  log.withRun(run.id).info("run", `Run requested (${isCron ? "schedule" : `manual, by ${userEmail}`})`, { keyword_id: keywordId });
   const ctx: Ctx = { fetch, env, userAgent: env.SOCLISTEN_USER_AGENT || "SocListening/1.0 (keyword monitor)" };
-  EdgeRuntime.waitUntil(runCollection(supabaseStore(db), ctx, { runId: run.id, keywordId, budgetMs: BUDGET_MS }));
+  EdgeRuntime.waitUntil(runCollection(supabaseStore(db), ctx, { runId: run.id, keywordId, budgetMs: BUDGET_MS, log }));
   return json({ started: true, run_id: run.id }, 202);
+}
+
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
+  if (req.method !== "POST") return json({ error: "Method not allowed" }, 405);
+  try {
+    return await handle(req);
+  } catch (err) {
+    // Unexpected failures: full detail in the function logs, a readable message for the dashboard.
+    console.error(JSON.stringify({ level: "error", source: "function", message: "Unhandled error", ...errorDetails(err), stack: (err as Error)?.stack }));
+    return json({ error: `Server error: ${(err as Error)?.message ?? String(err)}` }, 500);
+  }
 });

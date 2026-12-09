@@ -4,6 +4,11 @@
   "type": "module",
   "scripts": {
     "test": "node --test tests/*.test.ts",
-    "serve": "python -m http.server 3000 --directory web"
+    "serve": "python -m http.server 3000 --directory web",
+    "link": "supabase link",
+    "db:push": "supabase db push",
+    "secrets:set": "supabase secrets set --env-file supabase/functions/.env",
+    "functions:deploy": "supabase functions deploy collect --no-verify-jwt",
+    "deploy": "supabase db push && supabase functions deploy collect --no-verify-jwt"
   }
 }

@@ -44,19 +44,47 @@ const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const fmt = new Intl.NumberFormat();
 
-function must({ data, error, count }) {
-  if (error) throw new Error(error.code === "23505" ? "That already exists" : error.message);
+class AppError extends Error {
+  constructor(message, details = {}) {
+    super(message);
+    this.details = details;
+  }
+}
+
+const FRIENDLY = {
+  "23505": "That already exists.",
+  "42501": "You don't have permission to do that.",
+  "23514": "That value isn't allowed.",
+  PGRST301: "Your session has expired. Sign in again.",
+};
+
+function must({ data, error, count, status }) {
+  if (error) {
+    const msg = FRIENDLY[error.code] ?? error.message ?? "Database request failed";
+    throw new AppError(msg, { code: error.code, message: error.message, details: error.details, hint: error.hint, status });
+  }
   return count !== undefined && count !== null ? { data, count } : data;
 }
 
 async function invoke(body) {
   const { data, error } = await sb.functions.invoke("collect", { body });
-  if (error) {
-    let msg = error.message;
-    try { msg = (await error.context.json()).error ?? msg; } catch {}
-    throw new Error(msg);
+  if (!error) return data;
+  if (error.name === "FunctionsFetchError") {
+    throw new AppError("Couldn't reach the collect Edge Function. Check that it is deployed (npm run functions:deploy) and that you are online.",
+      { function: "collect", action: body.action, error: error.message, cause: String(error.context?.message ?? error.context ?? "") });
   }
-  return data;
+  if (error.name === "FunctionsRelayError") {
+    throw new AppError("Supabase couldn't start the collect Edge Function. See Supabase Dashboard > Edge Functions > collect > Logs.",
+      { function: "collect", action: body.action, error: error.message });
+  }
+  // FunctionsHttpError: the function answered with an error status and a JSON {error} body.
+  const res = error.context;
+  let payload = {};
+  try { payload = await res.clone().json(); } catch { try { payload = { body: await res.text() }; } catch {} }
+  const hint = res?.status === 404 ? "The collect function isn't deployed yet: run npm run functions:deploy."
+    : res?.status === 401 ? "Your session has expired. Sign in again."
+    : payload.error ?? error.message;
+  throw new AppError(hint, { function: "collect", action: body.action, status: res?.status, response: payload });
 }
 
 function toast(msg) {
@@ -66,7 +94,27 @@ function toast(msg) {
   clearTimeout(toast._t);
   toast._t = setTimeout(() => (t.hidden = true), 4000);
 }
-const guard = (fn) => async (...args) => { try { await fn(...args); } catch (err) { toast(err.message); } };
+function showError(err, context = "") {
+  const message = err?.message ?? String(err);
+  const details = { ...(context ? { while: context } : {}), ...(err?.details ?? {}), ...(err?.stack && !err?.details ? { stack: err.stack } : {}) };
+  console.error(`[SocListening] ${context || "Error"}:`, message, details);
+  $("#error-title").textContent = context ? `Couldn't ${context}` : "Something went wrong";
+  $("#error-text").textContent = message;
+  const hasDetails = Object.keys(details).length > (context ? 1 : 0);
+  $("#error-more").hidden = !hasDetails;
+  $("#error-details").textContent = JSON.stringify(details, null, 2);
+  $("#error-banner").hidden = false;
+}
+function clearError() { $("#error-banner").hidden = true; }
+$("#error-close").addEventListener("click", clearError);
+
+// Wrap UI handlers so every failure is shown, with what the user was trying to do.
+const guard = (fn, context = "") => async (...args) => {
+  try { await fn(...args); } catch (err) { showError(err, context); }
+};
+
+window.addEventListener("error", (e) => showError(e.error ?? new Error(e.message), "run the dashboard"));
+window.addEventListener("unhandledrejection", (e) => showError(e.reason, "complete a background task"));
 
 function timeAgo(iso) {
   if (!iso) return "";
@@ -164,10 +212,11 @@ async function onSession(session) {
 }
 
 // ------------------------------------------------------------------ tabs
-$$(".tab").forEach((b) => b.addEventListener("click", () => {
-  $$(".tab").forEach((t) => t.classList.toggle("active", t === b));
-  $$(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${b.dataset.view}`));
-  guard(({ dashboard: refreshDashboard, keywords: loadKeywords, sources: loadSources, settings: loadSettings })[b.dataset.view])();
+$(".tab").forEach((b) => b.addEventListener("click", () => {
+  $(".tab").forEach((t) => t.classList.toggle("active", t === b));
+  $(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${b.dataset.view}`));
+  const loaders = { dashboard: refreshDashboard, keywords: loadKeywords, sources: loadSources, logs: () => loadLogs(false), settings: loadSettings };
+  guard(loaders[b.dataset.view], `load the ${b.textContent} tab`)();
 }));
 
 // ------------------------------------------------------------------ dashboard
@@ -376,7 +425,7 @@ $("#export").addEventListener("click", guard(async () => {
     btn.disabled = false;
     btn.textContent = "Export CSV";
   }
-}));
+}, "export mentions"));
 
 ["#f-keyword", "#f-source", "#f-sentiment", "#f-unread", "#f-starred"].forEach((s) => $(s).addEventListener("change", guard(refreshDashboard)));
 let qTimer;
@@ -418,8 +467,9 @@ $("#kw-form").addEventListener("submit", guard(async (e) => {
   must(await sb.from("keywords").insert({ term, exclude: f.get("exclude").trim() }));
   e.target.reset();
   await loadKeywords();
+  clearError();
   toast("Keyword added. Press Run to collect now.");
-}));
+}, "add the keyword"));
 
 $("#kw-list").addEventListener("change", guard(async (e) => {
   const id = e.target.closest("tr")?.dataset.id;
@@ -441,15 +491,20 @@ $("#kw-list").addEventListener("click", guard(async (e) => {
   } else if (e.target.classList.contains("kw-run")) {
     await startRun(Number(tr.dataset.id));
   }
-}));
+}, "update the keyword"));
 
 // ------------------------------------------------------------------ sources & feeds
 async function loadCatalogue() {
   try {
     state.sources = await invoke({ action: "sources" });
+    state.catalogueError = null;
   } catch (err) {
-    console.warn("Could not load channel catalogue from the collect function:", err.message);
+    state.catalogueError = err.message;
+    console.warn("[SocListening] Could not load channel status from the collect function:", err.message, err.details);
   }
+  const box = $("#catalogue-error");
+  box.hidden = !state.catalogueError;
+  box.textContent = state.catalogueError ? `Channel status unavailable: ${state.catalogueError}` : "";
 }
 
 async function loadSources() {
@@ -489,7 +544,7 @@ $("#feed-form").addEventListener("submit", guard(async (e) => {
   must(await sb.from("feeds").insert({ name: f.name.trim(), url: f.url.trim(), kind: f.kind }));
   e.target.reset();
   await loadSources();
-}));
+}, "add the feed"));
 
 $("#feed-list").addEventListener("change", guard(async (e) => {
   const id = e.target.closest("tr")?.dataset.id;
@@ -537,7 +592,7 @@ $("#settings-form").addEventListener("submit", guard(async (e) => {
   $("#settings-msg").textContent = "Saved.";
   setTimeout(() => ($("#settings-msg").textContent = ""), 2500);
   renderRunStatus();
-}));
+}, "save settings"));
 
 $("#member-form").addEventListener("submit", guard(async (e) => {
   e.preventDefault();
@@ -546,7 +601,7 @@ $("#member-form").addEventListener("submit", guard(async (e) => {
   e.target.reset();
   toast("Member saved");
   await loadSettings();
-}));
+}, "add the member"));
 $("#member-list").addEventListener("click", guard(async (e) => {
   const tr = e.target.closest("tr");
   if (tr && e.target.classList.contains("member-del") && confirm("Remove this member's access?")) {
@@ -568,9 +623,84 @@ function renderRuns() {
       `${esc(k === "_run" ? "Run" : sourceLabel(k))}: ${v.new} new${v.errors.length ? ` <span class="pill err" title="${esc(v.errors.join("\n"))}">${esc(v.errors[0])}${v.errors.length > 1 ? ` +${v.errors.length - 1}` : ""}</span>` : ""}`).join(" · ");
     return `<tr><td title="${esc(r.started_at)}">${new Date(r.started_at).toLocaleString()}</td><td>${esc(r.trigger)}</td>
       <td><span class="pill ${cls[r.status] ?? ""}">${esc(r.status)}</span></td>
-      <td class="num">${fmt.format(r.new_mentions)}</td><td class="errs">${details}</td></tr>`;
-  }).join("") || `<tr><td colspan="5" class="empty">No runs yet.</td></tr>`;
+      <td class="num">${fmt.format(r.new_mentions)}</td><td class="errs">${details}</td>
+      <td><button class="link" data-run-logs="${r.id}">Logs</button></td></tr>`;
+  }).join("") || `<tr><td colspan="6" class="empty">No runs yet.</td></tr>`;
 }
+
+$("#run-list").addEventListener("click", (e) => {
+  const id = e.target.dataset.runLogs;
+  if (id) openLogs({ run: id });
+});
+
+function renderRunAlert() {
+  const last = state.runs.find((r) => r.status !== "running");
+  const el = $("#run-alert");
+  const bad = last && ["failed", "partial", "interrupted"].includes(last.status);
+  el.hidden = !bad || state.dismissedRunAlert === last?.id;
+  if (!bad) return;
+  const errors = Object.entries(last.summary || {}).filter(([, v]) => v.errors?.length)
+    .map(([k, v]) => `${k === "_run" ? "Run" : sourceLabel(k)}: ${v.errors[0]}`);
+  el.classList.toggle("err", last.status !== "partial");
+  el.innerHTML = `<div><b>Last run ${last.status === "partial" ? "finished with errors" : last.status}</b> (${timeAgo(last.started_at)}).
+    ${esc(errors.slice(0, 3).join(" · "))}${errors.length > 3 ? ` · +${errors.length - 3} more` : ""}</div>
+    <div><button class="link" data-alert-logs>View logs</button> <button class="link" data-alert-dismiss>Dismiss</button></div>`;
+  $("[data-alert-logs]", el).onclick = () => openLogs({ run: last.id });
+  $("[data-alert-dismiss]", el).onclick = () => { state.dismissedRunAlert = last.id; el.hidden = true; };
+}
+
+// ------------------------------------------------------------------ logs
+const LOG_PAGE = 100;
+let logOffset = 0;
+
+function openLogs({ run = "", level = "" } = {}) {
+  $("#log-run").value = String(run);
+  if (run && !$("#log-run").value) { // run not in the dropdown yet
+    $("#log-run").insertAdjacentHTML("beforeend", `<option value="${esc(run)}">Run #${esc(run)}</option>`);
+    $("#log-run").value = String(run);
+  }
+  $("#log-level").value = level;
+  $$(".tab").find((t) => t.dataset.view === "logs").click();
+}
+
+async function loadLogs(append) {
+  logOffset = append ? logOffset + LOG_PAGE : 0;
+  let q = sb.from("logs").select("*").order("id", { ascending: false }).range(logOffset, logOffset + LOG_PAGE - 1);
+  const level = $("#log-level").value;
+  if (level === "warn") q = q.in("level", ["warn", "error"]);
+  if (level === "error") q = q.eq("level", "error");
+  if ($("#log-run").value) q = q.eq("run_id", Number($("#log-run").value));
+  const text = $("#log-q").value.trim();
+  if (text) q = q.ilike("message", `%${text.replace(/[%_\\]/g, (c) => "\\" + c)}%`);
+  const rows = must(await q);
+  const html = rows.map((l) => `
+    <tr class="log-row" data-id="${l.id}">
+      <td class="when" title="${esc(l.created_at)}">${new Date(l.created_at).toLocaleString()}</td>
+      <td><span class="pill lvl-${esc(l.level)}">${esc(l.level)}</span></td>
+      <td>${esc(l.source === "run" || l.source.includes(":") ? l.source : sourceLabel(l.source))}</td>
+      <td>${esc(l.message)}</td>
+      <td class="num">${l.run_id ? `#${l.run_id}` : ""}</td>
+    </tr>
+    <tr class="log-details" data-for="${l.id}" hidden><td colspan="5"><pre>${esc(JSON.stringify(l.details, null, 2))}</pre></td></tr>`).join("");
+  const list = $("#log-list");
+  list.innerHTML = append ? list.innerHTML + html : (html || `<tr><td colspan="5" class="empty">No log entries match. Logs appear after the first collection run.</td></tr>`);
+  $("#log-more").hidden = rows.length < LOG_PAGE;
+  const runSel = $("#log-run"), current = runSel.value;
+  runSel.innerHTML = `<option value="">All runs</option>` + state.runs.map((r) =>
+    `<option value="${r.id}">#${r.id} · ${new Date(r.started_at).toLocaleString()} · ${esc(r.status)}</option>`).join("");
+  if (current && !runSel.querySelector(`option[value="${current}"]`)) runSel.insertAdjacentHTML("beforeend", `<option value="${esc(current)}">Run #${esc(current)}</option>`);
+  runSel.value = current;
+}
+
+$("#log-list").addEventListener("click", (e) => {
+  const row = e.target.closest(".log-row");
+  if (row) { const d = $(`.log-details[data-for="${row.dataset.id}"]`); d.hidden = !d.hidden; }
+});
+["#log-level", "#log-run"].forEach((sel) => $(sel).addEventListener("change", guard(() => loadLogs(false), "load logs")));
+let logTimer;
+$("#log-q").addEventListener("input", () => { clearTimeout(logTimer); logTimer = setTimeout(guard(() => loadLogs(false), "search logs"), 300); });
+$("#log-refresh").addEventListener("click", guard(() => loadLogs(false), "load logs"));
+$("#log-more").addEventListener("click", guard(() => loadLogs(true), "load more logs"));
 
 let wasRunning = false;
 function renderRunStatus() {
@@ -587,8 +717,11 @@ function renderRunStatus() {
   }
   $("#run-status").textContent = running ? "" :
     [last ? `Last run ${timeAgo(last.started_at)}${last.new_mentions ? ` · ${last.new_mentions} new` : ""}` : "", next].filter(Boolean).join(" · ");
+  renderRunAlert();
   if (wasRunning && !running && last) {
-    toast(`Run finished: ${last.new_mentions} new mention(s)`);
+    if (last.status === "ok") toast(`Run finished: ${last.new_mentions} new mention(s)`);
+    else showError(new AppError(`The run finished with status "${last.status}" and ${last.new_mentions} new mention(s). Open the Logs tab for details.`,
+      { run_id: last.id, summary: last.summary }), "complete the collection run");
     refreshActiveView();
   }
   wasRunning = running;
@@ -598,6 +731,7 @@ function refreshActiveView() {
   const v = $(".tab.active").dataset.view;
   if (v === "dashboard") guard(refreshDashboard)();
   else if (v === "keywords") guard(loadKeywords)();
+  else if (v === "logs") guard(() => loadLogs(false))();
 }
 
 async function startRun(keywordId) {
@@ -605,7 +739,7 @@ async function startRun(keywordId) {
   toast("Collection started…");
   await loadRuns();
 }
-$("#run-now").addEventListener("click", guard(() => startRun()));
+$("#run-now").addEventListener("click", guard(() => startRun(), "start a collection run"));
 
 // ------------------------------------------------------------------ boot
 async function boot() {
@@ -621,7 +755,10 @@ async function boot() {
   await Promise.all([refreshDashboard(), loadRuns()]);
   // Live run updates; the interval is a fallback in case the realtime socket drops.
   sb.channel("runs").on("postgres_changes", { event: "*", schema: "public", table: "runs" }, () => guard(loadRuns)()).subscribe();
+  sb.channel("logs").on("postgres_changes", { event: "INSERT", schema: "public", table: "logs" }, () => {
+    if ($("#view-logs").classList.contains("active") && logOffset === 0) guard(() => loadLogs(false))();
+  }).subscribe();
   setInterval(guard(loadRuns), 20_000);
 }
 
-sb.auth.onAuthStateChange((_event, session) => { setTimeout(() => guard(onSession)(session), 0); });
+sb.auth.onAuthStateChange((_event, session) => { setTimeout(() => guard(onSession, "load your workspace")(session), 0); });

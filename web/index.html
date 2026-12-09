@@ -12,6 +12,16 @@
 </head>
 <body>
 
+<!-- Errors stay on screen until dismissed. -->
+<div id="error-banner" class="error-banner" role="alert" hidden>
+  <div class="error-body">
+    <b id="error-title">Something went wrong</b>
+    <div id="error-text"></div>
+    <details id="error-more" hidden><summary>Technical details</summary><pre id="error-details"></pre></details>
+  </div>
+  <button class="error-close" id="error-close" aria-label="Dismiss">×</button>
+</div>
+
 <!-- ======================== SIGN IN ======================== -->
 <div id="screen-auth" class="auth-wrap" hidden>
   <div class="auth-card">
@@ -47,6 +57,7 @@
     <button class="tab active" data-view="dashboard">Dashboard</button>
     <button class="tab" data-view="keywords">Keywords</button>
     <button class="tab" data-view="sources">Sources</button>
+    <button class="tab" data-view="logs">Logs</button>
     <button class="tab" data-view="settings">Settings</button>
   </nav>
   <div class="run-box">
@@ -59,6 +70,7 @@
 <main>
   <!-- ======================== DASHBOARD ======================== -->
   <section id="view-dashboard" class="view active">
+    <div id="run-alert" class="run-alert" hidden></div>
     <div class="filters">
       <select id="f-keyword"><option value="">All keywords</option></select>
       <select id="f-source"><option value="">All sources</option></select>
@@ -136,6 +148,7 @@
   <section id="view-sources" class="view">
     <div class="card">
       <h3>Channels</h3>
+      <div id="catalogue-error" class="inline-error" hidden></div>
       <p class="muted">Channels marked <span class="pill warn">needs key</span> are skipped until their credentials are added as Edge Function secrets (<code>supabase secrets set …</code>).</p>
       <div id="src-list" class="src-grid"></div>
     </div>
@@ -150,6 +163,29 @@
       </form>
       <table class="tbl"><thead><tr><th>Name</th><th>URL</th><th>Type</th><th>Active</th><th></th></tr></thead>
         <tbody id="feed-list"></tbody></table>
+    </div>
+  </section>
+
+  <!-- ======================== LOGS ======================== -->
+  <section id="view-logs" class="view">
+    <div class="card">
+      <div class="card-head">
+        <h3>Activity log</h3>
+        <div class="actions">
+          <select id="log-level">
+            <option value="">All levels</option>
+            <option value="warn">Warnings &amp; errors</option>
+            <option value="error">Errors only</option>
+          </select>
+          <select id="log-run"><option value="">All runs</option></select>
+          <input id="log-q" type="search" placeholder="Search logs…">
+          <button class="btn" id="log-refresh">Refresh</button>
+        </div>
+      </div>
+      <p class="muted">Collector activity from the last 30 days. Click an entry to see its details. For low-level output, see Supabase Dashboard &gt; Edge Functions &gt; collect &gt; Logs.</p>
+      <table class="tbl logs"><thead><tr><th>Time</th><th>Level</th><th>Source</th><th>Message</th><th class="num">Run</th></tr></thead>
+        <tbody id="log-list"></tbody></table>
+      <div class="pager"><button class="btn" id="log-more">Load more</button></div>
     </div>
   </section>
 
@@ -180,7 +216,7 @@
     </div>
     <div class="card">
       <h3>Recent runs</h3>
-      <table class="tbl"><thead><tr><th>Started</th><th>Trigger</th><th>Status</th><th class="num">New</th><th>Details</th></tr></thead>
+      <table class="tbl"><thead><tr><th>Started</th><th>Trigger</th><th>Status</th><th class="num">New</th><th>Details</th><th></th></tr></thead>
         <tbody id="run-list"></tbody></table>
     </div>
   </section>

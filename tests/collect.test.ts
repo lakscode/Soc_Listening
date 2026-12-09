@@ -157,3 +157,46 @@ test("runCollection skips work past the time budget", async () => {
   assert.deepEqual(r.summary.hackernews.errors, ["Skipped: run time budget reached"]);
   assert.equal(r.status, "failed");
 });
+
+test("runCollection logs start, failures and finish, then flushes to the sink", async () => {
+  const { Logger } = await import("../supabase/functions/_shared/log.ts");
+  const saved: Array<{ level: string; source: string; message: string; run_id: number | null }> = [];
+  const log = new Logger(null, async (entries) => void saved.push(...entries));
+  const { store } = memoryStore(["hackernews", "web"]);
+  const ctx: Ctx = { fetch: fakeFetch([]), env: {}, userAgent: "test" };
+
+  const origError = console.error, origWarn = console.warn, origLog = console.log;
+  console.error = console.warn = console.log = () => {}; // keep test output clean
+  try {
+    await runCollection(store, ctx, { runId: 7, log });
+  } finally {
+    console.error = origError; console.warn = origWarn; console.log = origLog;
+  }
+
+  assert.ok(saved.length >= 3);
+  assert.ok(saved.every((e) => e.run_id === 7));
+  assert.match(saved[0].message, /^Run started: 1 keyword\(s\), 2 channel\(s\)/);
+  const feedWarn = saved.find((e) => e.source === "web" && e.level === "warn");
+  assert.match(feedWarn!.message, /Could not download "Broken"/);
+  assert.match(saved.at(-1)!.message, /^Run finished/);
+  assert.ok(!saved.some((e) => e.level === "debug"), "debug entries stay in the console only");
+});
+
+test("a failing insert is logged as an error without aborting the run", async () => {
+  const { Logger } = await import("../supabase/functions/_shared/log.ts");
+  const saved: Array<{ level: string; message: string }> = [];
+  const log = new Logger(null, async (entries) => void saved.push(...entries));
+  const { store } = memoryStore(["hackernews"]);
+  store.insertMentions = async () => { throw new Error("permission denied for table mentions"); };
+  const ctx: Ctx = { fetch: fakeFetch([]), env: {}, userAgent: "test" };
+  const origError = console.error, origWarn = console.warn, origLog = console.log;
+  console.error = console.warn = console.log = () => {};
+  try {
+    const r = await runCollection(store, ctx, { runId: 8, log });
+    assert.equal(r.status, "failed");
+    assert.deepEqual(r.summary.hackernews.errors, ["Saving failed: permission denied for table mentions"]);
+  } finally {
+    console.error = origError; console.warn = origWarn; console.log = origLog;
+  }
+  assert.ok(saved.some((e) => e.level === "error" && /Could not save mentions for "REstack"/.test(e.message)));
+});

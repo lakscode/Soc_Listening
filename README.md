@@ -29,6 +29,8 @@ supabase secrets set --env-file supabase/functions/.env
 supabase functions deploy collect --no-verify-jwt
 ```
 
+The same steps are available as npm scripts: `npm run link`, `npm run db:push`, `npm run secrets:set`, `npm run functions:deploy` (or `npm run deploy` for the database and the function together).
+
 4. **Turn on the schedule.** Open `supabase/setup/vault.sql`, replace the two placeholders and run it in the Dashboard SQL editor. The cron secret must match the `CRON_SECRET` you set in step 2.
 5. **Configure Auth.** In the Dashboard, go to Authentication > URL Configuration. Set the Site URL to wherever the dashboard will be hosted (for local use, `http://127.0.0.1:3000`). Leave **Confirm email** on, because the email-domain auto-approval below depends on it.
 6. **Configure the dashboard.** Copy `web/config.example.js` to `web/config.js` and fill in the project URL and the **publishable** key (`sb_publishable_…`) from Project Settings > API Keys. The dashboard refuses to start if it finds a secret key there.
@@ -86,6 +88,13 @@ The app skips any channel that has no credentials and marks it *needs key* on th
 5. The function deletes old mentions according to the retention setting (starred mentions are kept). If a webhook is configured, it posts a summary of the new mentions to Slack or Teams.
 
 Edge Functions have a time limit, so the function stops starting new searches after `RUN_BUDGET_SECONDS` (default 120). Searches it skips are listed in the run history. If a run is left marked as running for more than 15 minutes, it is marked *interrupted*.
+
+## Logs and errors
+
+- **Logs tab:** collector activity from the last 30 days. It covers run start and finish, failed searches and feeds, channels skipped for missing keys, save errors, webhook results, and sign-ins refused because the cron secret doesn't match. You can filter by level, run or text, and click an entry to see its details. Settings > Recent runs has a **Logs** link for each run.
+- **Function logs:** the same entries, plus per-search debug lines, go to Supabase Dashboard > Edge Functions > collect > Logs as JSON.
+- **Dashboard errors** appear in a red banner that stays until you dismiss it. The banner says what failed and why, and has a *Technical details* section with the Postgres error code or HTTP status. Common causes get a plain explanation: the function isn't deployed, the session has expired, or you don't have permission. Each error is also written to the browser console.
+- **Problem runs:** if the last run failed, finished with errors or was interrupted, a notice appears on the Dashboard with a link to that run's logs.
 
 ## Development
 
