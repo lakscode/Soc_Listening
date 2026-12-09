@@ -999,14 +999,28 @@ $("#clear-data").addEventListener("click", guard(async () => {
   if (typed === null) return;
   if (typed.trim() !== "DELETE") throw new AppError("Nothing was deleted: the confirmation text didn't match DELETE.");
   const btn = $("#clear-data");
+  const label = btn.textContent;
   btn.disabled = true;
   try {
-    const r = must(await sb.rpc("clear_collected_data", { p_keep_starred: keepStarred, p_clear_history: clearHistory }));
+    // A run in progress would keep adding mentions, so the database refuses until it finishes.
+    // Runs stop within a few minutes; wait for it and clear then, rather than making the admin retry.
+    const giveUp = Date.now() + 10 * 60_000;
+    let res = await sb.rpc("clear_collected_data", { p_keep_starred: keepStarred, p_clear_history: clearHistory });
+    while (res.error?.hint === "run_in_progress" && Date.now() < giveUp) {
+      if (btn.textContent !== "Waiting for the current run to finish…") {
+        btn.textContent = "Waiting for the current run to finish…";
+        toast("A collection run is in progress. Data will be cleared as soon as it finishes.");
+      }
+      await new Promise((r) => setTimeout(r, 5000));
+      res = await sb.rpc("clear_collected_data", { p_keep_starred: keepStarred, p_clear_history: clearHistory });
+    }
+    const r = must(res);
     toast(`Deleted ${fmt.format(r.mentions)} mention(s)${clearHistory ? `, ${fmt.format(r.runs)} run(s) and ${fmt.format(r.logs)} log entries` : ""}.`);
     clearError();
     await Promise.all([loadRuns(), loadSettings()]);
   } finally {
     btn.disabled = false;
+    btn.textContent = label;
   }
 }, "clear collected data"));
 

@@ -54,7 +54,12 @@ h3.mt { margin-top: 22px; }
 /* ---------- top bar ---------- */
 .topbar { display: flex; align-items: center; gap: 24px; padding: 10px 24px; background: var(--surface-1); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; }
 .brand { display: flex; align-items: center; gap: 10px; font-size: 16px; }
-.logo { background: var(--brand); color: var(--brand-ink); font-weight: 700; border-radius: 6px; padding: 4px 7px; font-size: 13px; letter-spacing: .5px; }
+.brand-logo { display: block; height: 24px; width: auto; }
+.brand .product { padding-left: 10px; border-left: 1px solid var(--border); font-weight: 600; color: var(--text-primary); line-height: 24px; }
+@media (prefers-color-scheme: dark) {
+  /* The green wordmark is too dark to read on the dark surface; show it in white there. */
+  .brand-logo { filter: brightness(0) invert(1); }
+}
 .tabs { display: flex; gap: 4px; }
 .tab { background: none; border: 0; padding: 8px 14px; border-radius: 6px; cursor: pointer; color: var(--text-secondary); }
 .tab:hover { background: var(--grid); }

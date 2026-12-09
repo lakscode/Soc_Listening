@@ -4,6 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>REstack Forecaster</title>
+  <link rel="icon" href="images/restack-mark.svg" type="image/svg+xml">
+  <meta name="theme-color" content="#00674f">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Roboto+Slab:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -25,7 +27,7 @@
 <!-- ======================== SIGN IN ======================== -->
 <div id="screen-auth" class="auth-wrap" hidden>
   <div class="auth-card">
-    <div class="brand"><span class="logo">RE</span><span>REstack <b>Forecaster</b></span></div>
+    <div class="brand"><img class="brand-logo" src="images/restack-logo.png" alt="REstack" width="139" height="24"><span class="product">Forecaster</span></div>
     <form id="auth-form">
       <input name="email" type="email" placeholder="Work email" required autocomplete="email">
       <input name="password" type="password" placeholder="Password" required minlength="8" autocomplete="current-password">
@@ -42,7 +44,7 @@
 <!-- ======================== WAITING FOR ACCESS ======================== -->
 <div id="screen-pending" class="auth-wrap" hidden>
   <div class="auth-card">
-    <div class="brand"><span class="logo">RE</span><span>REstack <b>Forecaster</b></span></div>
+    <div class="brand"><img class="brand-logo" src="images/restack-logo.png" alt="REstack" width="139" height="24"><span class="product">Forecaster</span></div>
     <h3>Waiting for access</h3>
     <p class="muted">You're signed in as <b id="pending-email"></b>, but an admin hasn't added your account yet. Ask an admin to add you on the Settings tab, then reload this page.</p>
     <button class="btn" data-signout>Sign out</button>
@@ -52,7 +54,7 @@
 <!-- ======================== APP ======================== -->
 <div id="screen-app" hidden>
 <header class="topbar">
-  <div class="brand"><span class="logo">RE</span><span>REstack <b>Forecaster</b></span></div>
+  <div class="brand"><img class="brand-logo" src="images/restack-logo.png" alt="REstack" width="139" height="24"><span class="product">Forecaster</span></div>
   <nav class="tabs" role="tablist">
     <button class="tab active" data-view="dashboard">Dashboard</button>
     <button class="tab" data-view="watchlist">Watchlist</button>
