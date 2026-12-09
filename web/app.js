@@ -96,7 +96,7 @@ function toast(msg) {
 }
 function showError(err, context = "") {
   const message = err?.message ?? String(err);
-  const details = { ...(context ? { while: context } : {}), ...(err?.details ?? {}), ...(err?.stack && !err?.details ? { stack: err.stack } : {}) };
+  const details = { ...(context ? { while: context } : {}), ...(err?.details ?? {}), ...(err?.stack ? { stack: err.stack } : {}) };
   console.error(`[SocListening] ${context || "Error"}:`, message, details);
   $("#error-title").textContent = context ? `Couldn't ${context}` : "Something went wrong";
   $("#error-text").textContent = message;
@@ -386,14 +386,14 @@ $("#mentions").addEventListener("click", guard(async (e) => {
     li.classList.toggle("unread", !read);
     e.target.textContent = read ? "Mark unread" : "Mark read";
   }
-}));
+}, "update the mention"));
 
-$("#more").addEventListener("click", guard(() => { state.offset += state.pageSize; return loadMentions(true); }));
+$("#more").addEventListener("click", guard(() => { state.offset += state.pageSize; return loadMentions(true); }, "load more mentions"));
 $("#mark-read").addEventListener("click", guard(async () => {
   const n = must(await sb.rpc("mark_mentions_read", { f: filters() }));
   toast(`${n} marked as read`);
   await refreshDashboard();
-}));
+}, "mark mentions as read"));
 
 $("#export").addEventListener("click", guard(async () => {
   const btn = $("#export");
@@ -427,13 +427,13 @@ $("#export").addEventListener("click", guard(async () => {
   }
 }, "export mentions"));
 
-["#f-keyword", "#f-source", "#f-sentiment", "#f-unread", "#f-starred"].forEach((s) => $(s).addEventListener("change", guard(refreshDashboard)));
+["#f-keyword", "#f-source", "#f-sentiment", "#f-unread", "#f-starred"].forEach((s) => $(s).addEventListener("change", guard(refreshDashboard, "filter mentions")));
 let qTimer;
-$("#f-q").addEventListener("input", () => { clearTimeout(qTimer); qTimer = setTimeout(guard(refreshDashboard), 300); });
+$("#f-q").addEventListener("input", () => { clearTimeout(qTimer); qTimer = setTimeout(guard(refreshDashboard, "search mentions"), 300); });
 $$("#f-days button").forEach((b) => b.addEventListener("click", () => {
   $$("#f-days button").forEach((x) => x.classList.toggle("on", x === b));
   state.days = b.dataset.days;
-  guard(refreshDashboard)();
+  guard(refreshDashboard, "change the time range")();
 }));
 window.addEventListener("resize", () => state.stats && renderDaily(state.stats.daily));
 
@@ -479,7 +479,7 @@ $("#kw-list").addEventListener("change", guard(async (e) => {
     must(await sb.from("keywords").update({ exclude: e.target.value.trim() }).eq("id", id));
     toast("Exclusions saved");
   }
-}));
+}, "update the keyword"));
 
 $("#kw-list").addEventListener("click", guard(async (e) => {
   const tr = e.target.closest("tr");
@@ -535,7 +535,7 @@ async function loadSources() {
 $("#src-list").addEventListener("change", guard(async (e) => {
   const key = e.target.dataset.src;
   if (key) must(await sb.from("sources").update({ enabled: e.target.checked }).eq("key", key));
-}));
+}, "switch the channel on or off"));
 
 $("#feed-form").addEventListener("submit", guard(async (e) => {
   e.preventDefault();
@@ -549,14 +549,14 @@ $("#feed-form").addEventListener("submit", guard(async (e) => {
 $("#feed-list").addEventListener("change", guard(async (e) => {
   const id = e.target.closest("tr")?.dataset.id;
   if (id && e.target.classList.contains("feed-on")) must(await sb.from("feeds").update({ enabled: e.target.checked }).eq("id", id));
-}));
+}, "switch the feed on or off"));
 $("#feed-list").addEventListener("click", guard(async (e) => {
   const tr = e.target.closest("tr");
   if (tr?.dataset.id && e.target.classList.contains("feed-del") && confirm("Remove this feed?")) {
     must(await sb.from("feeds").delete().eq("id", tr.dataset.id));
     await loadSources();
   }
-}));
+}, "remove the feed"));
 
 // ------------------------------------------------------------------ settings, members & runs
 async function loadSettings() {
@@ -608,7 +608,7 @@ $("#member-list").addEventListener("click", guard(async (e) => {
     must(await sb.rpc("remove_member", { p_user_id: tr.dataset.id }));
     await loadSettings();
   }
-}));
+}, "remove the member"));
 
 async function loadRuns() {
   state.runs = must(await sb.from("runs").select("*").order("id", { ascending: false }).limit(20));
@@ -729,9 +729,9 @@ function renderRunStatus() {
 
 function refreshActiveView() {
   const v = $(".tab.active").dataset.view;
-  if (v === "dashboard") guard(refreshDashboard)();
-  else if (v === "keywords") guard(loadKeywords)();
-  else if (v === "logs") guard(() => loadLogs(false))();
+  if (v === "dashboard") guard(refreshDashboard, "refresh the dashboard")();
+  else if (v === "keywords") guard(loadKeywords, "refresh keywords")();
+  else if (v === "logs") guard(() => loadLogs(false), "refresh logs")();
 }
 
 async function startRun(keywordId) {
@@ -754,11 +754,11 @@ async function boot() {
   fillFilterOptions();
   await Promise.all([refreshDashboard(), loadRuns()]);
   // Live run updates; the interval is a fallback in case the realtime socket drops.
-  sb.channel("runs").on("postgres_changes", { event: "*", schema: "public", table: "runs" }, () => guard(loadRuns)()).subscribe();
+  sb.channel("runs").on("postgres_changes", { event: "*", schema: "public", table: "runs" }, () => guard(loadRuns, "refresh run status")()).subscribe();
   sb.channel("logs").on("postgres_changes", { event: "INSERT", schema: "public", table: "logs" }, () => {
-    if ($("#view-logs").classList.contains("active") && logOffset === 0) guard(() => loadLogs(false))();
+    if ($("#view-logs").classList.contains("active") && logOffset === 0) guard(() => loadLogs(false), "refresh logs")();
   }).subscribe();
-  setInterval(guard(loadRuns), 20_000);
+  setInterval(guard(loadRuns, "refresh run status"), 20_000);
 }
 
 sb.auth.onAuthStateChange((_event, session) => { setTimeout(() => guard(onSession, "load your workspace")(session), 0); });
