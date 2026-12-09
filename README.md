@@ -37,6 +37,15 @@ The same steps are available as npm scripts: `npm run link`, `npm run db:push`, 
 7. **Run the dashboard.** Use `npm run serve` (which runs `python -m http.server 3000 --directory web`) and open http://127.0.0.1:3000. You can also host the `web/` folder on any static host, such as Netlify, Vercel, Azure Static Web Apps or GitHub Pages.
 8. **Sign up right away.** The first account created becomes the **admin**.
 
+## Hosting the dashboard on Vercel
+
+The dashboard is a static site, so it needs no server functions. `vercel.json` serves the `web/` folder as-is, and `.vercelignore` keeps `legacy/`, `supabase/` and `tests/` out of the upload. Without it, Vercel can pick up the old Python app and fail with `500 FUNCTION_INVOCATION_FAILED`.
+
+1. In Vercel, go to Project > Settings > Build and Deployment. Leave **Root Directory** empty (the repo root) and set **Framework Preset** to *Other*. `vercel.json` supplies everything else.
+2. Commit `web/config.js` with your project URL and **publishable** key. It is meant to be public.
+3. In Supabase, go to Authentication > URL Configuration. Set the **Site URL** to your Vercel URL, and add `https://<your-app>.vercel.app/**` under **Redirect URLs** so confirmation and magic-link emails return to the dashboard.
+4. Optional: lock the function's CORS to the dashboard with `supabase secrets set ALLOWED_ORIGIN=https://<your-app>.vercel.app`.
+
 ## API keys
 
 Supabase is retiring the legacy JWT-based `anon` and `service_role` keys in early 2027. This app uses the new keys:

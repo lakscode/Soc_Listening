@@ -1,0 +1,7 @@
+# The dashboard is a static site in web/. Nothing else belongs on Vercel:
+# the old Python app would otherwise be detected and run as a (crashing) serverless function.
+legacy/
+supabase/
+tests/
+*.py
+requirements*.txt
