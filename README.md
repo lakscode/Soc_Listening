@@ -96,7 +96,20 @@ The app skips any channel that has no credentials and marks it *needs key* on th
 4. Each result goes through four steps: exclude terms are applied, a sentiment score is added, the result is upserted with `ON CONFLICT DO NOTHING` on `(keyword_id, dedupe_key)`, and new rows are counted.
 5. The function deletes old mentions according to the retention setting (starred mentions are kept). If a webhook is configured, it posts a summary of the new mentions to Slack or Teams.
 
-Edge Functions have a time limit, so the function stops starting new searches after `RUN_BUDGET_SECONDS` (default 120). Searches it skips are listed in the run history. If a run is left marked as running for more than 15 minutes, it is marked *interrupted*.
+Edge Functions have a time limit, so the function stops starting new searches after `RUN_BUDGET_SECONDS` (default 120). Runs rotate: the `checks` table records when each keyword was last searched on each channel, and every run starts with the searches checked longest ago. Searches that don't fit are *deferred* (shown in the run history, not counted as errors) and go first in the next run. A long watchlist is therefore fully covered over a few scheduled runs. If a run is left marked as running for more than 15 minutes, it is marked *interrupted*.
+
+## Watchlist
+
+The **Watchlist** tab tracks companies. A company is a keyword of kind `company`, with a category, ticker and region. It is searched on every channel like any other keyword. Migration `20261209000005_watchlist.sql` seeds 77 major real estate and related companies in Canada and the US: portals and proptech, brokerages, commercial real estate services, REITs, investors and operators, homebuilders and developers, and mortgage and title. Add, pause or remove companies on the tab. Names that are also everyday words (Compass, Century 21) come with exclusions.
+
+For a period of 7, 30 or 90 days, each company shows:
+
+- mentions, and the change against the previous period of the same length;
+- a daily sparkline and the sentiment split;
+- *deal news*: stories collected for the topic keywords (acquisitions, funding, IPO…) that name the company;
+- its busiest channel and its last mention.
+
+**Mentions** opens the dashboard filtered to the company, and the deal-news count opens the dashboard searching for its name. The Keywords tab now lists topics only. The dashboard's keyword filter groups topics and companies.
 
 ## Schedule and clearing data
 

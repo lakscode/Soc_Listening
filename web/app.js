@@ -261,7 +261,7 @@ async function onSession(session) {
 $$(".tab").forEach((b) => b.addEventListener("click", () => {
   $$(".tab").forEach((t) => t.classList.toggle("active", t === b));
   $$(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${b.dataset.view}`));
-  const loaders = { dashboard: refreshDashboard, keywords: loadKeywords, sources: loadSources, logs: () => loadLogs(false), settings: loadSettings };
+  const loaders = { dashboard: refreshDashboard, watchlist: loadWatchlist, keywords: loadKeywords, sources: loadSources, logs: () => loadLogs(false), settings: loadSettings };
   guard(loaders[b.dataset.view], `load the ${b.textContent} tab`)();
 }));
 
@@ -410,6 +410,21 @@ function mentionHtml(m) {
   </li>`;
 }
 
+function csvCell(v) {
+  let s = String(v ?? "");
+  if (/^[=+\-@]/.test(s)) s = "'" + s; // keep spreadsheet apps from evaluating formulas
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+function downloadCsv(name, cols, rows) {
+  const csv = [cols.join(","), ...rows.map((r) => r.map(csvCell).join(","))].join("\r\n");
+  const a = Object.assign(document.createElement("a"), {
+    href: URL.createObjectURL(new Blob(["﻿" + csv], { type: "text/csv" })),
+    download: `${name}-${new Date().toISOString().slice(0, 10)}.csv`,
+  });
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
 const setMention = async (id, patch) => must(await sb.from("mentions").update(patch).eq("id", id));
 
 $("#mentions").addEventListener("click", guard(async (e) => {
@@ -453,19 +468,8 @@ $("#export").addEventListener("click", guard(async () => {
       if (data.length < 1000) break;
     }
     const cols = ["ts", "keyword", "source", "source_name", "author", "title", "url", "snippet", "sentiment_label", "sentiment", "starred"];
-    const cell = (v) => {
-      let s = String(v ?? "");
-      if (/^[=+\-@]/.test(s)) s = "'" + s; // keep spreadsheet apps from evaluating formulas
-      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-    };
-    const csv = [cols.join(","), ...rows.map((m) => cols.map((c) =>
-      cell(c === "keyword" ? m.keywords?.term : c === "source" ? sourceLabel(m.source) : m[c])).join(","))].join("\r\n");
-    const a = Object.assign(document.createElement("a"), {
-      href: URL.createObjectURL(new Blob(["﻿" + csv], { type: "text/csv" })),
-      download: `mentions-${new Date().toISOString().slice(0, 10)}.csv`,
-    });
-    a.click();
-    URL.revokeObjectURL(a.href);
+    downloadCsv("mentions", cols, rows.map((m) => cols.map((c) =>
+      c === "keyword" ? m.keywords?.term : c === "source" ? sourceLabel(m.source) : m[c])));
     if (rows.length >= 20000) toast("Exported the newest 20,000 mentions");
   } finally {
     btn.disabled = false;
@@ -486,16 +490,182 @@ window.addEventListener("resize", () => state.stats && renderDaily(state.stats.d
 function fillFilterOptions() {
   const kwSel = $("#f-keyword"), srcSel = $("#f-source");
   const kv = kwSel.value, sv = srcSel.value;
-  kwSel.innerHTML = `<option value="">All keywords</option>` + state.keywords.map((k) => `<option value="${k.id}">${esc(k.term)}</option>`).join("");
+  const opts = (kind) => state.keywords.filter((k) => (k.kind ?? "topic") === kind)
+    .map((k) => `<option value="${k.id}">${esc(k.term)}</option>`).join("");
+  const topics = opts("topic"), companies = opts("company");
+  kwSel.innerHTML = `<option value="">All keywords &amp; companies</option>`
+    + (topics ? `<optgroup label="Topics">${topics}</optgroup>` : "")
+    + (companies ? `<optgroup label="Watchlist companies">${companies}</optgroup>` : "");
   srcSel.innerHTML = `<option value="">All sources</option>` + state.sources.map((s) => `<option value="${esc(s.key)}">${esc(s.label)}</option>`).join("");
   kwSel.value = kv; srcSel.value = sv;
 }
 
+// ------------------------------------------------------------------ watchlist
+// Companies are keywords of kind 'company'; watchlist_stats() returns per-company tracking figures.
+const watch = { days: 30, rows: [] };
+
+/** Keyword list behind the dashboard filter (topics and companies). */
+async function reloadKeywordList() {
+  state.keywords = must(await sb.from("keywords").select("id, term, kind").order("term"));
+  fillFilterOptions();
+}
+
+async function loadWatchlist() {
+  watch.rows = must(await sb.rpc("watchlist_stats", { p_days: watch.days })) ?? [];
+  const uniq = (key) => [...new Set(watch.rows.map((r) => r[key]).filter(Boolean))].sort();
+  for (const [sel, key, all] of [["#w-category", "category", "All categories"], ["#w-region", "region", "All regions"]]) {
+    const el = $(sel), v = el.value;
+    el.innerHTML = `<option value="">${all}</option>` + uniq(key).map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
+    el.value = v;
+  }
+  $("#w-categories").innerHTML = uniq("category").map((c) => `<option value="${esc(c)}">`).join("");
+  renderWatchlist();
+}
+
+function visibleWatch() {
+  const cat = $("#w-category").value, region = $("#w-region").value;
+  const q = $("#w-q").value.trim().toLowerCase(), activeOnly = $("#w-active").checked;
+  return watch.rows.filter((r) => (!cat || r.category === cat) && (!region || r.region === region)
+    && (!activeOnly || r.enabled)
+    && (!q || r.term.toLowerCase().includes(q) || r.ticker.toLowerCase().includes(q)));
+}
+
+function trendText(now, before) {
+  if (!now && !before) return "no change";
+  if (!before) return "▲ new";
+  const pct = Math.round(((now - before) / before) * 100);
+  return pct === 0 ? "no change" : `${pct > 0 ? "▲" : "▼"} ${Math.abs(pct)}%`;
+}
+
+function sparkline(daily) {
+  const counts = new Map(daily.map((d) => [d.day, d.n]));
+  const end = new Date(); end.setUTCHours(0, 0, 0, 0);
+  const days = [];
+  for (let i = watch.days - 1; i >= 0; i--) {
+    const d = new Date(end); d.setUTCDate(d.getUTCDate() - i);
+    const key = d.toISOString().slice(0, 10);
+    days.push({ day: key, n: counts.get(key) || 0 });
+  }
+  const W = 120, H = 28, max = Math.max(1, ...days.map((d) => d.n));
+  const slot = W / days.length, bw = Math.max(1, slot - (days.length > 40 ? 0.5 : 1));
+  const bars = days.map((d, i) => {
+    const h = d.n ? Math.max(2, (d.n / max) * (H - 2)) : 0;
+    return `<g><rect x="${(i * slot).toFixed(2)}" y="${(H - 1 - h).toFixed(2)}" width="${bw.toFixed(2)}" height="${h.toFixed(2)}" rx="${Math.min(1.5, bw / 2)}"></rect>`
+      + `<rect x="${(i * slot).toFixed(2)}" y="0" width="${slot.toFixed(2)}" height="${H}" fill="transparent"><title>${d.day}: ${d.n} mention(s)</title></rect></g>`;
+  }).join("");
+  return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Mentions per day, last ${watch.days} days">`
+    + `<line class="base" x1="0" x2="${W}" y1="${H - 0.5}" y2="${H - 0.5}"></line>${bars}</svg>`;
+}
+
+function sentimentCell(r) {
+  if (!r.mentions) return `<span class="muted">–</span>`;
+  const neu = Math.max(0, r.mentions - r.positive - r.negative);
+  const pct = (n) => (n / r.mentions) * 100;
+  const seg = (cls, n) => (n ? `<span class="${cls}" style="width:${pct(n).toFixed(1)}%"></span>` : "");
+  return `<div class="sentbar" title="${r.positive} positive · ${neu} neutral · ${r.negative} negative">${seg("p", r.positive)}${seg("u", neu)}${seg("n", r.negative)}</div>
+    <div class="sent-text">${r.positive} pos · ${r.negative} neg</div>`;
+}
+
+function renderWatchlist() {
+  const rows = visibleWatch();
+  const sum = (k) => rows.reduce((a, r) => a + (r[k] || 0), 0);
+  const total = sum("mentions"), previous = sum("previous");
+  $("#w-t-count").textContent = fmt.format(rows.length);
+  $("#w-t-active").textContent = `${rows.filter((r) => r.enabled).length} active`;
+  $("#w-t-total").textContent = fmt.format(total);
+  $("#w-t-change").textContent = `${trendText(total, previous)} vs previous ${watch.days} days`;
+  $("#w-t-deals").textContent = fmt.format(sum("deal_mentions"));
+  const top = rows.reduce((a, r) => (r.mentions > (a?.mentions ?? 0) ? r : a), null);
+  $("#w-t-top").textContent = top ? `${top.term} (${fmt.format(top.mentions)})` : "–";
+  $("#w-count").textContent = `(${rows.length} of ${watch.rows.length})`;
+  $("#w-list").innerHTML = rows.map((r) => `
+    <tr data-id="${r.id}" class="${r.enabled ? "" : "off"}">
+      <td class="co"><b>${esc(r.term)}</b><span class="muted small">${esc([r.ticker, r.region].filter(Boolean).join(" · "))}</span></td>
+      <td>${esc(r.category)}</td>
+      <td class="num"><b>${fmt.format(r.mentions)}</b><div class="delta" title="${fmt.format(r.previous)} in the previous ${watch.days} days">${trendText(r.mentions, r.previous)}</div></td>
+      <td>${sparkline(r.daily)}</td>
+      <td>${sentimentCell(r)}</td>
+      <td class="num">${r.deal_mentions ? `<button class="link w-deals" title="Acquisition, funding and IPO stories that name ${esc(r.term)}">${fmt.format(r.deal_mentions)}</button>` : "0"}</td>
+      <td>${r.top_source ? esc(sourceLabel(r.top_source)) : '<span class="muted">–</span>'}</td>
+      <td>${r.last_mention_at ? `<span title="${esc(r.last_mention_at)}">${timeAgo(r.last_mention_at)}</span>` : '<span class="muted">Not yet</span>'}</td>
+      <td><label class="switch" title="Include in collection runs"><input type="checkbox" class="w-on" ${r.enabled ? "checked" : ""}><span></span></label></td>
+      <td class="actions-cell"><button class="btn w-view">Mentions</button> <button class="btn w-run">Run</button> <button class="btn danger w-del">Remove</button></td>
+    </tr>`).join("") || `<tr><td colspan="10" class="empty">${watch.rows.length ? "No companies match these filters." : "No companies on the watchlist yet. Add one below."}</td></tr>`;
+}
+
+/** Open the dashboard filtered to a company (or searching for its name), over the watchlist's period. */
+function openDashboard({ keywordId = "", q = "" }) {
+  $("#f-keyword").value = String(keywordId);
+  $("#f-q").value = q;
+  state.days = String(watch.days);
+  $$("#f-days button").forEach((x) => x.classList.toggle("on", x.dataset.days === state.days));
+  $$(".tab").find((t) => t.dataset.view === "dashboard").click();
+}
+
+$$("#w-days button").forEach((b) => b.addEventListener("click", () => {
+  $$("#w-days button").forEach((x) => x.classList.toggle("on", x === b));
+  watch.days = Number(b.dataset.days);
+  guard(loadWatchlist, "change the watchlist period")();
+}));
+["#w-category", "#w-region", "#w-active"].forEach((s) => $(s).addEventListener("change", renderWatchlist));
+$("#w-q").addEventListener("input", renderWatchlist);
+
+$("#w-list").addEventListener("change", guard(async (e) => {
+  const tr = e.target.closest("tr");
+  if (!tr?.dataset.id || !e.target.classList.contains("w-on")) return;
+  must(await sb.from("keywords").update({ enabled: e.target.checked }).eq("id", tr.dataset.id));
+  const row = watch.rows.find((r) => String(r.id) === tr.dataset.id);
+  if (row) row.enabled = e.target.checked;
+  tr.classList.toggle("off", !e.target.checked);
+  $("#w-t-active").textContent = `${visibleWatch().filter((r) => r.enabled).length} active`;
+}, "update the company"));
+
+$("#w-list").addEventListener("click", guard(async (e) => {
+  const tr = e.target.closest("tr");
+  const row = watch.rows.find((r) => String(r.id) === tr?.dataset.id);
+  if (!row) return;
+  if (e.target.classList.contains("w-view")) openDashboard({ keywordId: row.id });
+  else if (e.target.classList.contains("w-deals")) openDashboard({ q: row.term });
+  else if (e.target.classList.contains("w-run")) await startRun(row.id);
+  else if (e.target.classList.contains("w-del")) {
+    if (!confirm(`Remove "${row.term}" from the watchlist and delete its mentions?`)) return;
+    must(await sb.from("keywords").delete().eq("id", row.id));
+    await Promise.all([loadWatchlist(), reloadKeywordList()]);
+    toast(`${row.term} removed`);
+  }
+}, "update the company"));
+
+$("#w-form").addEventListener("submit", guard(async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const term = f.get("term").trim();
+  if (term.length < 2) throw new Error("Company name must be at least 2 characters");
+  const { error } = await sb.from("keywords").insert({
+    term, kind: "company", category: f.get("category").trim(), ticker: f.get("ticker").trim().toUpperCase(),
+    region: f.get("region"), exclude: f.get("exclude").trim(),
+  });
+  if (error?.code === "23505") throw new AppError(`"${term}" is already on the watchlist or the keyword list.`, error);
+  must({ data: null, error });
+  e.target.reset();
+  await Promise.all([loadWatchlist(), reloadKeywordList()]);
+  clearError();
+  toast(`${term} added. Press Run on its row to collect now.`);
+}, "add the company"));
+
+$("#w-export").addEventListener("click", () => {
+  const cols = ["company", "ticker", "category", "region", "active", `mentions_${watch.days}d`, `previous_${watch.days}d`,
+    "positive", "negative", "deal_news", "busiest_channel", "last_mention"];
+  downloadCsv("watchlist", cols, visibleWatch().map((r) => [r.term, r.ticker, r.category, r.region, r.enabled ? "yes" : "no",
+    r.mentions, r.previous, r.positive, r.negative, r.deal_mentions, r.top_source ? sourceLabel(r.top_source) : "", r.last_mention_at ?? ""]));
+});
+
 // ------------------------------------------------------------------ keywords
 async function loadKeywords() {
-  state.keywords = must(await sb.from("keywords").select("*, mentions(count)").order("term"));
-  fillFilterOptions();
-  $("#kw-list").innerHTML = state.keywords.map((k) => `
+  const [topics] = await Promise.all([
+    sb.from("keywords").select("*, mentions(count)").eq("kind", "topic").order("term").then(must),
+    reloadKeywordList(),
+  ]);
+  $("#kw-list").innerHTML = topics.map((k) => `
     <tr data-id="${k.id}">
       <td><b>${esc(k.term)}</b></td>
       <td><input class="kw-ex" value="${esc(k.exclude)}" placeholder="none" maxlength="1000" style="width:100%"></td>
@@ -867,7 +1037,7 @@ async function renderSites() {
     if (!s) return `<span class="muted">Not checked</span>`;
     const errs = feedName ? s.errors.filter((e) => e.startsWith(`${feedName}:`)) : s.errors;
     if (errs.length) return `<span class="pill err" title="${esc(errs.join("\n"))}">${esc(errs[0])}</span>`;
-    return feedName ? `<span class="muted">OK</span>` : `${fmt.format(s.new)} new`;
+    return feedName ? `<span class="muted">OK</span>` : `${fmt.format(s.new)} new${s.deferred ? ` <span class="muted">· ${s.deferred} deferred</span>` : ""}`;
   };
   const link = (url) => /^https?:\/\//.test(url) && !url.includes("{")
     ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>` : `<code>${esc(url)}</code>`;
@@ -926,7 +1096,7 @@ function renderRuns() {
   const cls = { ok: "ok", partial: "warn", failed: "err", interrupted: "err", running: "" };
   $("#run-list").innerHTML = state.runs.map((r) => {
     const details = Object.entries(r.summary || {}).map(([k, v]) =>
-      `${esc(k === "_run" ? "Run" : sourceLabel(k))}: ${v.new} new${v.errors.length ? ` <span class="pill err" title="${esc(v.errors.join("\n"))}">${esc(v.errors[0])}${v.errors.length > 1 ? ` +${v.errors.length - 1}` : ""}</span>` : ""}`).join(" · ");
+      `${esc(k === "_run" ? "Run" : sourceLabel(k))}: ${v.new} new${v.deferred ? ` <span class="muted" title="Didn't fit in this run's time budget; these go first next run">(${v.deferred} deferred)</span>` : ""}${v.errors.length ? ` <span class="pill err" title="${esc(v.errors.join("\n"))}">${esc(v.errors[0])}${v.errors.length > 1 ? ` +${v.errors.length - 1}` : ""}</span>` : ""}`).join(" · ");
     return `<tr><td title="${esc(r.started_at)}">${new Date(r.started_at).toLocaleString()}</td><td>${esc(r.trigger)}</td>
       <td><span class="pill ${cls[r.status] ?? ""}">${esc(r.status)}</span></td>
       <td class="num">${fmt.format(r.new_mentions)}</td><td class="errs">${details}</td>
@@ -1032,6 +1202,7 @@ function renderRunStatus() {
 function refreshActiveView() {
   const v = $(".tab.active").dataset.view;
   if (v === "dashboard") guard(refreshDashboard, "refresh the dashboard")();
+  else if (v === "watchlist") guard(loadWatchlist, "refresh the watchlist")();
   else if (v === "keywords") guard(loadKeywords, "refresh keywords")();
   else if (v === "logs") guard(() => loadLogs(false), "refresh logs")();
 }
@@ -1047,7 +1218,7 @@ $("#run-now").addEventListener("click", guard(() => startRun(), "start a collect
 async function boot() {
   state.booted = true;
   const [keywords, settings] = await Promise.all([
-    sb.from("keywords").select("id, term").order("term").then(must),
+    sb.from("keywords").select("id, term, kind").order("term").then(must),
     sb.from("app_settings").select("*").eq("id", 1).single().then(must),
     loadCatalogue(),
   ]);

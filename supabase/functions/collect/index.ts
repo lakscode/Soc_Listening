@@ -90,6 +90,26 @@ function supabaseStore(db: SupabaseClient): Store {
         status, new_mentions: newMentions, summary, finished_at: new Date().toISOString(),
       }).eq("id", runId));
     },
+    async lastChecks() {
+      // keywords × channels can pass the API's 1000-row page, so read it in pages.
+      const out = new Map<string, number>();
+      for (let from = 0; ; from += 1000) {
+        const rows = must(await db.from("checks").select("keyword_id, source, last_checked_at")
+          .order("keyword_id").order("source").range(from, from + 999)) as
+          Array<{ keyword_id: number; source: string; last_checked_at: string }>;
+        for (const r of rows) out.set(`${r.keyword_id}:${r.source}`, Date.parse(r.last_checked_at));
+        if (rows.length < 1000) return out;
+      }
+    },
+    async markChecked(pairs) {
+      const now = new Date().toISOString();
+      for (let i = 0; i < pairs.length; i += 500) {
+        must(await db.from("checks").upsert(
+          pairs.slice(i, i + 500).map((p) => ({ ...p, last_checked_at: now })),
+          { onConflict: "keyword_id,source" },
+        ));
+      }
+    },
   };
 }
 

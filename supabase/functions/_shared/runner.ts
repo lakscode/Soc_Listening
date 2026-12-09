@@ -40,9 +40,13 @@ export interface Store {
   settings(): Promise<Settings>;
   purgeOlderThan(days: number): Promise<void>;
   finishRun(runId: number, status: string, newMentions: number, summary: Summary): Promise<void>;
+  /** When each (keyword, channel) search last ran, keyed `${keywordId}:${source}`, in epoch ms. Optional. */
+  lastChecks?(): Promise<Map<string, number>>;
+  /** Remember that these searches ran now, so the next run starts with the ones checked longest ago. */
+  markChecked?(pairs: Array<{ keyword_id: number; source: string }>): Promise<void>;
 }
 
-export type Summary = Record<string, { new: number; errors: string[] }>;
+export type Summary = Record<string, { new: number; errors: string[]; deferred?: number }>;
 
 export function toRows(kw: Keyword, source: string, items: Item[], filterLocally: boolean): MentionRow[] {
   const excludes = parseExcludes(kw.exclude);
@@ -142,18 +146,27 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
       }
     };
 
+    // A watchlist can hold more searches than one run's budget allows, so runs rotate: searches checked
+    // longest ago (or never) go first, and whatever doesn't fit is deferred to the next run.
+    let lastChecks = new Map<string, number>();
+    try {
+      if (store.lastChecks) lastChecks = await store.lastChecks();
+    } catch (err) {
+      log.warn("run", "Could not read search rotation; searching in list order", errorDetails(err));
+    }
+    const checked: Array<{ keyword_id: number; source: string }> = [];
+
     // Rate-limited channels (GDELT) queue internally; in the shared pool their waiting calls would hold
     // worker slots and stall every other channel, so they run in a lane of their own.
-    const tasks: Array<() => Promise<void>> = [];
-    const labels: string[] = [];
-    const serialTasks: Array<() => Promise<void>> = [];
-    const serialLabels: string[] = [];
+    type Task = { run: () => Promise<void>; label: string; last: number };
+    const tasks: Task[] = [];
+    const serialTasks: Task[] = [];
     for (const col of active) {
       if (col.key === "web") {
         if (!keywords.length) continue;
         for (const feed of await store.feeds()) {
-          labels.push("web");
-          tasks.push(async () => {
+          // One download covers every keyword, so feeds always go first.
+          tasks.push({ label: "web", last: -Infinity, run: async () => {
             let body: string;
             try {
               body = await downloadFeed(ctx, feed);
@@ -163,13 +176,13 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
               return;
             }
             for (const kw of keywords) await store_(kw, col, await matchFeed(feed, body, kw.term), `web:${feed.name}`);
-          });
+          } });
         }
       } else {
-        const [lane, laneLabels] = col.serial ? [serialTasks, serialLabels] : [tasks, labels];
+        const lane = col.serial ? serialTasks : tasks;
         for (const kw of keywords) {
-          laneLabels.push(col.key);
-          lane.push(async () => {
+          lane.push({ label: col.key, last: lastChecks.get(`${kw.id}:${col.key}`) ?? -Infinity, run: async () => {
+            checked.push({ keyword_id: kw.id, source: col.key });
             let items: Item[];
             try {
               items = await col.search(ctx, kw.term);
@@ -179,22 +192,38 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
               return;
             }
             await store_(kw, col, items);
-          });
+          } });
         }
       }
     }
+    // Stable sort: equal ages keep list order, so never-checked searches run in keyword order.
+    const byAge = (a: Task, b: Task) => (a.last === b.last ? 0 : a.last < b.last ? -1 : 1);
+    tasks.sort(byAge);
+    serialTasks.sort(byAge);
 
     const deadline = Date.now() + (opts.budgetMs ?? 120_000);
-    let skipped = 0;
-    const skip = (lbls: string[]) => (i: number) => {
-      skipped++;
-      record(lbls[i], 0, "Skipped: run time budget reached");
+    let deferred = 0;
+    const defer = (lane: Task[]) => (i: number) => {
+      deferred++;
+      const s = (summary[lane[i].label] ??= { new: 0, errors: [] });
+      s.deferred = (s.deferred ?? 0) + 1;
     };
     await Promise.all([
-      pool(tasks, opts.concurrency ?? 6, deadline, skip(labels)),
-      pool(serialTasks, 1, deadline, skip(serialLabels)),
+      pool(tasks.map((t) => t.run), opts.concurrency ?? 6, deadline, defer(tasks)),
+      pool(serialTasks.map((t) => t.run), 1, deadline, defer(serialTasks)),
     ]);
-    if (skipped) log.warn("run", `${skipped} search(es) skipped: run time budget reached`, { budget_ms: opts.budgetMs ?? 120_000 });
+    if (deferred) {
+      log.info("run", `${deferred} search(es) deferred to the next run (time budget reached); they go first next time`, {
+        budget_ms: opts.budgetMs ?? 120_000, deferred,
+      });
+    }
+    if (checked.length && store.markChecked) {
+      try {
+        await store.markChecked(checked);
+      } catch (err) {
+        log.warn("run", "Could not save search rotation", errorDetails(err));
+      }
+    }
 
     const settings = await store.settings();
     await store.purgeOlderThan(settings.retention_days);

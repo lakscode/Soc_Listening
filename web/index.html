@@ -55,6 +55,7 @@
   <div class="brand"><span class="logo">RE</span><span>REstack <b>Social Listening</b></span></div>
   <nav class="tabs" role="tablist">
     <button class="tab active" data-view="dashboard">Dashboard</button>
+    <button class="tab" data-view="watchlist">Watchlist</button>
     <button class="tab" data-view="keywords">Keywords</button>
     <button class="tab" data-view="sources">Sources</button>
     <button class="tab" data-view="logs">Logs</button>
@@ -126,6 +127,57 @@
     </div>
   </section>
 
+  <!-- ======================== WATCHLIST ======================== -->
+  <section id="view-watchlist" class="view">
+    <div class="filters">
+      <select id="w-category"><option value="">All categories</option></select>
+      <select id="w-region"><option value="">All regions</option></select>
+      <div class="seg" id="w-days">
+        <button data-days="7">7d</button><button data-days="30" class="on">30d</button><button data-days="90">90d</button>
+      </div>
+      <input id="w-q" type="search" placeholder="Find a company…">
+      <label class="check"><input id="w-active" type="checkbox"> Active only</label>
+    </div>
+
+    <div class="tiles">
+      <div class="tile"><div class="tile-label">Companies tracked</div><div class="tile-value" id="w-t-count">–</div><div class="tile-sub" id="w-t-active"></div></div>
+      <div class="tile"><div class="tile-label">Mentions</div><div class="tile-value" id="w-t-total">–</div><div class="tile-sub" id="w-t-change"></div></div>
+      <div class="tile"><div class="tile-label">Deal news</div><div class="tile-value" id="w-t-deals">–</div><div class="tile-sub">acquisition, funding &amp; IPO stories naming a company</div></div>
+      <div class="tile"><div class="tile-label">Most mentioned</div><div class="tile-value small" id="w-t-top">–</div></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3>Companies <span class="muted" id="w-count"></span></h3>
+        <div class="actions"><button class="btn" id="w-export">Export CSV</button></div>
+      </div>
+      <p class="muted small">Each company is searched on every channel. Runs rotate through the list, so a long watchlist is fully covered over a few scheduled runs. Mentions compare with the previous period of the same length.</p>
+      <div class="tbl-scroll">
+      <table class="tbl watch">
+        <thead><tr>
+          <th>Company</th><th>Category</th><th class="num">Mentions</th><th>Trend</th><th>Sentiment</th>
+          <th class="num">Deal news</th><th>Busiest channel</th><th>Last mention</th><th>Active</th><th></th>
+        </tr></thead>
+        <tbody id="w-list"></tbody>
+      </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Add a company</h3>
+      <p class="muted">Use the name as it appears in the news. If the name is also an everyday word, add exclusions (comma-separated) to drop unrelated stories.</p>
+      <form id="w-form" class="row-form">
+        <input name="term" placeholder="Company name" required minlength="2" maxlength="200">
+        <input name="category" placeholder="Category (e.g. REIT)" maxlength="60" list="w-categories">
+        <datalist id="w-categories"></datalist>
+        <input name="ticker" placeholder="Ticker (optional)" maxlength="20" style="max-width:9rem">
+        <select name="region"><option value="US">US</option><option value="Canada">Canada</option><option value="">Other</option></select>
+        <input name="exclude" placeholder="Exclude terms (optional)" maxlength="1000">
+        <button class="btn primary">Add</button>
+      </form>
+    </div>
+  </section>
+
   <!-- ======================== KEYWORDS ======================== -->
   <section id="view-keywords" class="view">
     <div class="card">
@@ -138,7 +190,8 @@
       </form>
     </div>
     <div class="card">
-      <h3>Monitored keywords</h3>
+      <h3>Monitored topics</h3>
+      <p class="muted small">Companies are managed on the Watchlist tab.</p>
       <table class="tbl"><thead><tr><th>Keyword</th><th>Excludes</th><th class="num">Mentions</th><th>Active</th><th></th></tr></thead>
         <tbody id="kw-list"></tbody></table>
     </div>

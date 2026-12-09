@@ -150,12 +150,46 @@ test("runCollection filters, dedupes, records errors and notifies", async () => 
   assert.equal(finished.length, 2);
 });
 
-test("runCollection skips work past the time budget", async () => {
+test("runCollection defers work past the time budget without failing the run", async () => {
   const { store } = memoryStore(["hackernews"]);
   const ctx: Ctx = { fetch: fakeFetch([]), env: {}, userAgent: "test" };
   const r = await runCollection(store, ctx, { runId: 3, budgetMs: -1 });
-  assert.deepEqual(r.summary.hackernews.errors, ["Skipped: run time budget reached"]);
-  assert.equal(r.status, "failed");
+  assert.deepEqual(r.summary.hackernews, { new: 0, errors: [], deferred: 1 });
+  assert.equal(r.status, "ok");
+});
+
+test("runs rotate: searches checked longest ago go first, deferred ones lead the next run", async () => {
+  const { store } = memoryStore(["hackernews"]);
+  const terms = ["Alpha", "Bravo", "Charlie", "Delta"];
+  store.keywords = async () => terms.map((term, i) => ({ id: i + 1, term, exclude: "" }));
+  const checks = new Map<string, number>([["1:hackernews", 2000], ["2:hackernews", 1000]]); // 3 and 4 never checked
+  let clock = 5000;
+  store.lastChecks = async () => new Map(checks);
+  store.markChecked = async (pairs) => pairs.forEach((p) => checks.set(`${p.keyword_id}:${p.source}`, clock++));
+
+  const searched: string[] = [];
+  const slowFetch = (async (input: string | URL | Request) => {
+    searched.push(new URL(String(input)).searchParams.get("query") ?? "");
+    await new Promise((r) => setTimeout(r, 40));
+    return new Response(JSON.stringify({ hits: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  const ctx: Ctx = { fetch: slowFetch, env: {}, userAgent: "test" };
+
+  // Unlimited budget: never-checked first (in list order), then oldest check first.
+  await runCollection(store, ctx, { runId: 10, concurrency: 1 });
+  assert.deepEqual(searched.map((q) => q.replace(/"/g, "")), ["Charlie", "Delta", "Bravo", "Alpha"]);
+
+  // Tight budget: only the first search starts; the rest are deferred and lead the next run.
+  searched.length = 0;
+  const tight = await runCollection(store, ctx, { runId: 11, concurrency: 1, budgetMs: 10 });
+  assert.equal(searched.length, 1);
+  assert.equal(searched[0].replace(/"/g, ""), "Charlie"); // checked longest ago in run 10
+  assert.equal(tight.summary.hackernews.deferred, 3);
+  assert.equal(tight.status, "ok");
+
+  searched.length = 0;
+  await runCollection(store, ctx, { runId: 12, concurrency: 1 });
+  assert.deepEqual(searched.map((q) => q.replace(/"/g, "")), ["Delta", "Bravo", "Alpha", "Charlie"]);
 });
 
 test("runCollection logs start, failures and finish, then flushes to the sink", async () => {

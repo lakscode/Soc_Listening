@@ -234,3 +234,24 @@ fieldset { border: 0; padding: 0; margin: 0; display: contents; }
 .danger-card { border-color: var(--neg); }
 .danger-card h3 { color: var(--err-ink); }
 .clear-options { display: flex; gap: 20px; flex-wrap: wrap; margin: 4px 0 14px; }
+
+/* ---------- watchlist ---------- */
+.tbl-scroll { overflow-x: auto; }
+.tbl.watch td { font-size: 13px; vertical-align: middle; }
+.tbl.watch td.co b { display: block; }
+.tbl.watch td.co .small { white-space: nowrap; }
+.tbl.watch tr.off td { opacity: .55; }
+.tbl.watch th.sortable { cursor: pointer; user-select: none; }
+.tbl.watch th.sortable:hover { color: var(--text-primary); }
+.tbl.watch .actions-cell { white-space: nowrap; text-align: right; }
+.delta { font-size: 12px; white-space: nowrap; color: var(--text-secondary); }
+.spark { display: block; width: 120px; height: 28px; }
+.spark rect { fill: var(--series-1); }
+.spark .base { stroke: var(--grid); stroke-width: 1; }
+.sentbar { display: flex; width: 90px; height: 8px; border-radius: 4px; overflow: hidden; gap: 2px; background: transparent; }
+.sentbar span { display: block; height: 100%; }
+.sentbar .p { background: var(--pos); }
+.sentbar .u { background: var(--neu); }
+.sentbar .n { background: var(--neg); }
+.sent-text { font-size: 11px; color: var(--text-secondary); margin-top: 3px; white-space: nowrap; }
+optgroup { font-style: normal; font-weight: 600; }
