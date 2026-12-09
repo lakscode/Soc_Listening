@@ -192,11 +192,30 @@
   <!-- ======================== SETTINGS ======================== -->
   <section id="view-settings" class="view">
     <div class="card">
+      <div class="card-head"><h3>Schedule</h3><span id="sched-status"></span></div>
+      <div id="sched-setup" class="run-alert" hidden></div>
+      <form id="schedule-form" class="stack-form">
+        <fieldset id="schedule-fields">
+          <div class="seg" id="sched-mode" role="radiogroup" aria-label="Schedule">
+            <button type="button" data-mode="off">Off (manual only)</button>
+            <button type="button" data-mode="interval">Every few minutes</button>
+            <button type="button" data-mode="daily">Daily at set times</button>
+          </div>
+          <label data-for-mode="interval">Run every <input name="interval_minutes" type="number" min="5" max="1440" class="w-sm"> minutes <span class="muted">(5 to 1440)</span></label>
+          <div data-for-mode="daily" class="daily-box">
+            <div>Run at <span id="sched-times" class="time-list"></span> <button type="button" class="link admin-only" id="sched-add-time">+ Add a time</button></div>
+            <label>Time zone <select name="timezone" id="sched-tz"></select></label>
+          </div>
+          <p class="muted" id="sched-next"></p>
+          <div class="admin-only"><button class="btn primary">Save schedule</button> <span id="schedule-msg" class="muted"></span></div>
+        </fieldset>
+      </form>
+    </div>
+    <div class="card">
       <h3>Collection</h3>
       <p class="muted admin-note" hidden>Only admins can change these settings.</p>
       <form id="settings-form" class="stack-form">
         <fieldset id="settings-fields">
-          <label>Run automatically every <input name="interval_minutes" type="number" min="0" max="1440" class="w-sm"> minutes <span class="muted">(0 = manual only; checked every 5 minutes)</span></label>
           <label>Keep mentions for <input name="retention_days" type="number" min="0" max="3650" class="w-sm"> days <span class="muted">(starred are kept; 0 = forever)</span></label>
           <label>Alert webhook (Slack / Teams incoming webhook)<input name="webhook_url" type="url" placeholder="https://hooks.slack.com/…"></label>
           <label>Auto-approve sign-ups from this email domain <span class="muted">(blank = admins add everyone manually)</span><input name="allowed_email_domain" placeholder="example.com"></label>
@@ -224,6 +243,15 @@
       <h3>Recent runs</h3>
       <table class="tbl"><thead><tr><th>Started</th><th>Trigger</th><th>Status</th><th class="num">New</th><th>Details</th><th></th></tr></thead>
         <tbody id="run-list"></tbody></table>
+    </div>
+    <div class="card admin-only danger-card">
+      <h3>Clear collected data</h3>
+      <p class="muted">Permanently deletes collected mentions so you can start fresh. Keywords, channels, websites, settings and team members are kept. This can't be undone.</p>
+      <div class="clear-options">
+        <label class="check"><input type="checkbox" id="clear-keep-starred" checked> Keep starred mentions</label>
+        <label class="check"><input type="checkbox" id="clear-history"> Also clear run history and logs</label>
+      </div>
+      <button class="btn danger" id="clear-data">Clear collected data…</button>
     </div>
   </section>
 </main>

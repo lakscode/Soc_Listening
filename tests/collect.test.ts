@@ -224,3 +224,39 @@ test("readBearer strips the Bearer prefix and recognises user JWTs", async () =>
   assert.ok(!safeEqual("secret", "secreT"));
   assert.ok(!safeEqual("", ""));
 });
+
+// ---------------------------------------------------------------- schedule
+test("zonedToUtc handles fixed offsets and DST", async () => {
+  const { zonedToUtc } = await import("../supabase/functions/_shared/schedule.ts");
+  assert.equal(zonedToUtc(2026, 12, 9, 9, 0, "Asia/Kolkata").toISOString(), "2026-12-09T03:30:00.000Z");
+  assert.equal(zonedToUtc(2026, 12, 9, 9, 0, "America/New_York").toISOString(), "2026-12-09T14:00:00.000Z"); // EST
+  assert.equal(zonedToUtc(2026, 7, 9, 9, 0, "America/New_York").toISOString(), "2026-07-09T13:00:00.000Z"); // EDT
+  assert.equal(zonedToUtc(2026, 12, 9, 9, 0, "UTC").toISOString(), "2026-12-09T09:00:00.000Z");
+});
+
+test("interval schedule", async () => {
+  const { isDue, nextRunAt } = await import("../supabase/functions/_shared/schedule.ts");
+  const s = { schedule_mode: "interval" as const, interval_minutes: 30, daily_times: ["09:00"], timezone: "UTC" };
+  const now = new Date("2026-12-09T10:00:00Z");
+  assert.ok(isDue(s, null, now));
+  assert.ok(isDue(s, new Date("2026-12-09T09:30:10Z"), now)); // within the 30 s slack
+  assert.ok(!isDue(s, new Date("2026-12-09T09:45:00Z"), now));
+  assert.equal(nextRunAt(s, new Date("2026-12-09T09:45:00Z"), now)!.toISOString(), "2026-12-09T10:15:00.000Z");
+  assert.ok(!isDue({ ...s, schedule_mode: "off" }, null, now));
+  assert.equal(nextRunAt({ ...s, schedule_mode: "off" }, null, now), null);
+});
+
+test("daily schedule runs once per slot in the chosen timezone", async () => {
+  const { isDue, nextRunAt } = await import("../supabase/functions/_shared/schedule.ts");
+  // 09:00 and 17:30 India time = 03:30 and 12:00 UTC
+  const s = { schedule_mode: "daily" as const, interval_minutes: 30, daily_times: ["09:00", "17:30"], timezone: "Asia/Kolkata" };
+  const at = (iso: string) => new Date(iso);
+  assert.ok(!isDue(s, null, at("2026-12-09T03:25:00Z")), "before 09:00 IST, and yesterday's 17:30 slot is outside the catch-up window");
+  assert.ok(isDue(s, at("2026-12-08T12:00:00Z"), at("2026-12-09T03:31:00Z")), "09:00 IST passed, last run was yesterday");
+  assert.ok(!isDue(s, at("2026-12-09T03:31:00Z"), at("2026-12-09T03:36:00Z")), "already ran for the 09:00 slot");
+  assert.ok(isDue(s, at("2026-12-09T03:31:00Z"), at("2026-12-09T12:03:00Z")), "17:30 IST slot");
+  assert.ok(isDue(s, at("2026-12-08T12:00:00Z"), at("2026-12-09T09:00:00Z")), "missed 09:00 IST slot is caught up 5.5 h later");
+  assert.ok(!isDue(s, at("2026-12-08T12:00:00Z"), at("2026-12-09T10:00:00Z")), "but not 6.5 h later (outside the catch-up window)");
+  assert.equal(nextRunAt(s, at("2026-12-09T03:31:00Z"), at("2026-12-09T05:00:00Z"))!.toISOString(), "2026-12-09T12:00:00.000Z");
+  assert.equal(nextRunAt(s, at("2026-12-09T12:01:00Z"), at("2026-12-09T13:00:00Z"))!.toISOString(), "2026-12-10T03:30:00.000Z");
+});

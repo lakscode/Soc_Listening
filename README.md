@@ -21,7 +21,7 @@ supabase login
 supabase link --project-ref <your-project-ref>
 supabase db push
 
-# 2. Set the function secrets (CRON_SECRET is required; every other key is optional)
+# 2. Set the function secrets (all optional: API keys for the channels that need them)
 cp supabase/functions/.env.example supabase/functions/.env   # then edit it
 supabase secrets set --env-file supabase/functions/.env
 
@@ -31,7 +31,7 @@ supabase functions deploy collect --no-verify-jwt
 
 The same steps are available as npm scripts: `npm run link`, `npm run db:push`, `npm run secrets:set`, `npm run functions:deploy` (or `npm run deploy` for the database and the function together).
 
-4. **Turn on the schedule.** Open `supabase/setup/vault.sql`, replace the two placeholders and run it in the Dashboard SQL editor. The cron secret must match the `CRON_SECRET` you set in step 2.
+4. **Turn on the schedule.** After you sign in as admin, go to Settings > Schedule and click **Turn on the scheduler**. Choose *Every few minutes* or *Daily at set times* in your time zone. The scheduler's shared secret is generated inside the database, so you no longer need to set `CRON_SECRET` or run `supabase/setup/vault.sql`.
 5. **Configure Auth.** In the Dashboard, go to Authentication > URL Configuration. Set the Site URL to wherever the dashboard will be hosted (for local use, `http://127.0.0.1:3000`). Leave **Confirm email** on, because the email-domain auto-approval below depends on it.
 6. **Configure the dashboard.** Copy `web/config.example.js` to `web/config.js` and fill in the project URL and the **publishable** key (`sb_publishable_…`) from Project Settings > API Keys. The dashboard refuses to start if it finds a secret key there.
 7. **Run the dashboard.** Use `npm run serve` (which runs `python -m http.server 3000 --directory web`) and open http://127.0.0.1:3000. You can also host the `web/` folder on any static host, such as Netlify, Vercel, Azure Static Web Apps or GitHub Pages.
@@ -97,6 +97,12 @@ The app skips any channel that has no credentials and marks it *needs key* on th
 5. The function deletes old mentions according to the retention setting (starred mentions are kept). If a webhook is configured, it posts a summary of the new mentions to Slack or Teams.
 
 Edge Functions have a time limit, so the function stops starting new searches after `RUN_BUDGET_SECONDS` (default 120). Searches it skips are listed in the run history. If a run is left marked as running for more than 15 minutes, it is marked *interrupted*.
+
+## Schedule and clearing data
+
+- **Schedule** (Settings): choose *Off*, *Every few minutes* (5 to 1440), or *Daily at set times*, with one or more times in a chosen time zone. Daylight-saving changes are handled. pg_cron checks every 5 minutes whether a run is due, so runs start within about 5 minutes of the set time. If a daily time is missed, for example while the project was paused, it is made up if the scheduler checks in within 6 hours.
+- **Scheduler status** (next to the Schedule heading) shows whether the scheduler is set up and when it last checked in.
+- **Clear collected data** (admins only, at the bottom of Settings) permanently deletes collected mentions. You can keep starred mentions, and also clear the run history and logs. Keywords, channels, websites, settings and members are kept. You confirm by typing DELETE, and the clearing is recorded in the Logs tab.
 
 ## Logs and errors
 

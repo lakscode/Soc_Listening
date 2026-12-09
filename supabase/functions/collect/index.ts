@@ -6,6 +6,7 @@
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
 import { readBearer, safeEqual } from "../_shared/auth.ts";
 import { catalogue, type Ctx } from "../_shared/collectors.ts";
+import { isDue as scheduleDue, type Schedule } from "../_shared/schedule.ts";
 import { errorDetails, type LogEntry, Logger } from "../_shared/log.ts";
 import { type MentionRow, runCollection, type Store } from "../_shared/runner.ts";
 
@@ -92,16 +93,25 @@ function supabaseStore(db: SupabaseClient): Store {
   };
 }
 
-/** For cron calls: is a run due according to app_settings.interval_minutes? */
+/** For cron calls: is a run due under the schedule in app_settings? Also records that the scheduler checked in. */
 async function isDue(db: SupabaseClient): Promise<boolean> {
-  const { data: s } = await db.from("app_settings").select("interval_minutes").eq("id", 1).single();
-  const interval = s?.interval_minutes ?? 0;
-  if (interval <= 0) return false;
+  await db.from("app_settings").update({ last_cron_at: new Date().toISOString() }).eq("id", 1);
+  const { data: s } = await db.from("app_settings")
+    .select("schedule_mode, interval_minutes, daily_times, timezone").eq("id", 1).single();
+  if (!s || s.schedule_mode === "off") return false;
   const { count } = await db.from("keywords").select("id", { count: "exact", head: true }).eq("enabled", true);
   if (!count) return false;
   const { data: last } = await db.from("runs").select("started_at").order("started_at", { ascending: false }).limit(1).maybeSingle();
-  // 30 s of slack so a 5-minute cron tick does not just miss a 30-minute interval.
-  return !last || Date.now() - new Date(last.started_at).getTime() >= interval * 60_000 - 30_000;
+  return scheduleDue(s as Schedule, last ? new Date(last.started_at) : null);
+}
+
+/** Scheduled calls carry x-cron-secret: generated in Vault by the database (or the older CRON_SECRET env). */
+async function checkCronSecret(db: SupabaseClient, presented: string): Promise<boolean> {
+  if (!presented) return false;
+  if (CRON_SECRET && safeEqual(presented, CRON_SECRET)) return true;
+  const { data, error } = await db.rpc("check_cron_secret", { p_secret: presented });
+  if (error) throw new Error(`Could not verify the scheduler secret: ${error.message}`);
+  return data === true;
 }
 
 function logSink(db: SupabaseClient) {
@@ -115,12 +125,13 @@ async function handle(req: Request): Promise<Response> {
   const body = await req.json().catch(() => ({}));
   const db = createClient(SUPABASE_URL, secretKey(), { auth: { persistSession: false, autoRefreshToken: false } });
   const log = new Logger(null, logSink(db));
-  const isCron = safeEqual(req.headers.get("x-cron-secret") ?? "", CRON_SECRET);
+  const presented = req.headers.get("x-cron-secret") ?? "";
+  const isCron = await checkCronSecret(db, presented);
   const action = body.action ?? "run";
 
-  // A request that sends x-cron-secret but doesn't match is probably a misconfigured vault secret.
-  if (req.headers.get("x-cron-secret") && !isCron) {
-    log.error("auth", "Cron call rejected: x-cron-secret does not match CRON_SECRET. Check supabase/setup/vault.sql and the function secrets.");
+  // A request that sends x-cron-secret but doesn't match: the Vault secret was changed or replaced.
+  if (presented && !isCron) {
+    log.error("auth", "Scheduled call rejected: x-cron-secret does not match the soclistening_cron_secret Vault secret.");
     await log.flush();
     return json({ error: "Invalid cron secret" }, 401);
   }

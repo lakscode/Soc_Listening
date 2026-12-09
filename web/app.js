@@ -614,8 +614,11 @@ async function loadSettings() {
   renderSites().catch((err) => showError(err, "load the list of sites"));
   state.settings = settings;
   const f = $("#settings-form");
-  for (const k of ["interval_minutes", "retention_days", "webhook_url", "allowed_email_domain"]) f.elements[k].value = settings[k];
+  for (const k of ["retention_days", "webhook_url", "allowed_email_domain"]) f.elements[k].value = settings[k];
   $("#settings-fields").disabled = !isAdmin();
+  $("#schedule-fields").disabled = !isAdmin();
+  fillSchedule(settings);
+  loadSchedulerStatus().catch((err) => showError(err, "check the scheduler"));
   $$(".admin-only").forEach((el) => (el.hidden = !isAdmin()));
   $(".admin-note").hidden = isAdmin();
   $("#member-list").innerHTML = members.map((m) => `
@@ -631,15 +634,211 @@ $("#settings-form").addEventListener("submit", guard(async (e) => {
   e.preventDefault();
   const f = e.target.elements;
   must(await sb.from("app_settings").update({
-    interval_minutes: Number(f.interval_minutes.value), retention_days: Number(f.retention_days.value),
+    retention_days: Number(f.retention_days.value),
     webhook_url: f.webhook_url.value.trim(), allowed_email_domain: f.allowed_email_domain.value.trim().replace(/^@/, ""),
     updated_at: new Date().toISOString(),
   }).eq("id", 1));
-  state.settings = { ...state.settings, interval_minutes: Number(f.interval_minutes.value) };
   $("#settings-msg").textContent = "Saved.";
   setTimeout(() => ($("#settings-msg").textContent = ""), 2500);
   renderRunStatus();
 }, "save settings"));
+
+// ------------------------------------------------------------------ schedule
+// Browser copy of supabase/functions/_shared/schedule.ts (nextRunAt). Keep the two in step.
+function tzOffset(at, tz) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+    timeZone: tz, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+  }).formatToParts(at).map((x) => [x.type, x.value]));
+  return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) - Math.floor(at.getTime() / 1000) * 1000;
+}
+function zonedToUtc(y, m, d, hh, mm, tz) {
+  const guess = Date.UTC(y, m - 1, d, hh, mm);
+  let t = guess - tzOffset(new Date(guess), tz);
+  t = guess - tzOffset(new Date(t), tz);
+  return new Date(t);
+}
+function zonedDate(at, tz, delta) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" })
+    .formatToParts(at).map((x) => [x.type, x.value]));
+  const b = new Date(Date.UTC(+p.year, +p.month - 1, +p.day + delta));
+  return [b.getUTCFullYear(), b.getUTCMonth() + 1, b.getUTCDate()];
+}
+function validTz(tz) { try { new Intl.DateTimeFormat("en-US", { timeZone: tz }); return true; } catch { return false; } }
+function dailySlots(s, now, from, to) {
+  const tz = validTz(s.timezone) ? s.timezone : "UTC";
+  const out = [];
+  for (let d = from; d <= to; d++) {
+    const [y, m, day] = zonedDate(now, tz, d);
+    for (const t of s.daily_times ?? []) { const [hh, mm] = t.split(":").map(Number); out.push(zonedToUtc(y, m, day, hh, mm, tz)); }
+  }
+  return out.sort((a, b) => a - b);
+}
+function nextScheduledRun(s, last, now = new Date()) {
+  if (s.schedule_mode === "interval") {
+    if (!last) return now;
+    const next = new Date(last.getTime() + s.interval_minutes * 60_000);
+    return next < now ? now : next;
+  }
+  if (s.schedule_mode === "daily") {
+    const passed = dailySlots(s, now, -1, 0).filter((t) => t <= now && now - t <= 6 * 3600_000);
+    const latest = passed.at(-1);
+    if (latest && (!last || last < latest)) return now;
+    return dailySlots(s, now, 0, 1).find((t) => t > now) ?? null;
+  }
+  return null;
+}
+function formatWhen(d) {
+  const sameDay = d.toDateString() === new Date().toDateString();
+  return sameDay ? `at ${d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+    : d.toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
+}
+
+const sched = { mode: "interval", times: ["09:00"] };
+const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+
+function fillSchedule(s) {
+  sched.mode = s.schedule_mode;
+  sched.times = [...(s.daily_times ?? ["09:00"])];
+  $("#schedule-form").elements.interval_minutes.value = s.interval_minutes;
+  const zones = (Intl.supportedValuesOf?.("timeZone") ?? ["UTC", "Asia/Kolkata", "America/New_York", "America/Vancouver", "Europe/London"]);
+  // Until a daily schedule has been saved, suggest this browser's time zone rather than UTC.
+  const tz = s.schedule_mode !== "daily" && s.timezone === "UTC" ? browserTz : s.timezone;
+  const all = [...new Set(["UTC", tz, browserTz, ...zones])];
+  $("#sched-tz").innerHTML = all.map((z) => `<option value="${esc(z)}">${esc(z.replace(/_/g, " "))}${z === browserTz ? " (this device)" : ""}</option>`).join("");
+  $("#sched-tz").value = tz;
+  renderScheduleForm();
+}
+
+function scheduleDraft() {
+  const f = $("#schedule-form").elements;
+  return {
+    schedule_mode: sched.mode,
+    interval_minutes: Number(f.interval_minutes.value),
+    daily_times: [...new Set(sched.times.filter(Boolean))].sort(),
+    timezone: f.timezone.value,
+  };
+}
+
+function renderScheduleForm() {
+  $$("#sched-mode button").forEach((b) => {
+    b.classList.toggle("on", b.dataset.mode === sched.mode);
+    b.setAttribute("aria-checked", String(b.dataset.mode === sched.mode));
+  });
+  $$("[data-for-mode]").forEach((el) => (el.hidden = el.dataset.forMode !== sched.mode));
+  $("#sched-times").innerHTML = sched.times.map((t, i) => `
+    <span class="time-chip"><input type="time" value="${esc(t)}" data-i="${i}" required>${sched.times.length > 1 && isAdmin()
+      ? `<button type="button" data-remove="${i}" aria-label="Remove ${esc(t)}">×</button>` : ""}</span>`).join("");
+  renderNextRun();
+}
+
+function renderNextRun() {
+  const draft = scheduleDraft();
+  const last = state.runs[0] ? new Date(state.runs[0].started_at) : null;
+  const next = nextScheduledRun(draft, last);
+  const desc = draft.schedule_mode === "off" ? "Automatic runs are off. Use Run now to collect."
+    : draft.schedule_mode === "interval" ? `Runs every ${draft.interval_minutes || "?"} minutes.`
+    : `Runs daily at ${draft.daily_times.join(", ")} (${draft.timezone.replace(/_/g, " ")}).`;
+  $("#sched-next").textContent = desc + (next ? ` Next run ${next <= new Date() ? "within 5 minutes" : formatWhen(next)}.` : "");
+}
+
+$("#sched-mode").addEventListener("click", (e) => {
+  const mode = e.target.closest("[data-mode]")?.dataset.mode;
+  if (mode && isAdmin()) { sched.mode = mode; renderScheduleForm(); }
+});
+$("#sched-times").addEventListener("input", (e) => {
+  if (e.target.dataset.i !== undefined) { sched.times[Number(e.target.dataset.i)] = e.target.value; renderNextRun(); }
+});
+$("#sched-times").addEventListener("click", (e) => {
+  const i = e.target.dataset.remove;
+  if (i !== undefined) { sched.times.splice(Number(i), 1); renderScheduleForm(); }
+});
+$("#sched-add-time").addEventListener("click", () => {
+  if (sched.times.length >= 24) return toast("Up to 24 times a day");
+  const last = sched.times.at(-1) ?? "09:00";
+  const [h, m] = last.split(":").map(Number);
+  sched.times.push(`${String((h + 4) % 24).padStart(2, "0")}:${String(m).padStart(2, "0")}`);
+  renderScheduleForm();
+});
+["#sched-tz"].forEach((sel) => $(sel).addEventListener("change", renderNextRun));
+$("#schedule-form").elements.interval_minutes.addEventListener("input", renderNextRun);
+
+$("#schedule-form").addEventListener("submit", guard(async (e) => {
+  e.preventDefault();
+  const draft = scheduleDraft();
+  if (draft.schedule_mode === "interval" && !(draft.interval_minutes >= 5 && draft.interval_minutes <= 1440)) {
+    throw new AppError("Choose an interval between 5 and 1440 minutes.");
+  }
+  if (draft.schedule_mode === "daily" && !draft.daily_times.length) throw new AppError("Add at least one time of day.");
+  must(await sb.from("app_settings").update({ ...draft, updated_at: new Date().toISOString() }).eq("id", 1));
+  state.settings = { ...state.settings, ...draft };
+  sched.times = draft.daily_times;
+  renderScheduleForm();
+  renderRunStatus();
+  $("#schedule-msg").textContent = "Saved.";
+  setTimeout(() => ($("#schedule-msg").textContent = ""), 2500);
+  await loadSchedulerStatus();
+}, "save the schedule"));
+
+async function loadSchedulerStatus() {
+  const st = must(await sb.rpc("scheduler_status"));
+  const box = $("#sched-setup");
+  const pill = $("#sched-status");
+  const checkedMin = st?.last_cron_at ? (Date.now() - new Date(st.last_cron_at).getTime()) / 60_000 : null;
+  box.hidden = true;
+  box.classList.remove("err");
+
+  if (!st?.configured) {
+    pill.innerHTML = `<span class="pill warn">Scheduler not set up</span>`;
+    box.hidden = false;
+    box.innerHTML = isAdmin()
+      ? `<div><b>Automatic runs aren't switched on for this project yet.</b> Until they are, only Run now collects anything.</div>
+         <button class="btn primary" id="sched-enable">Turn on the scheduler</button>`
+      : `<div><b>Automatic runs aren't switched on yet.</b> Ask an admin to turn on the scheduler here.</div>`;
+    $("#sched-enable")?.addEventListener("click", guard(enableScheduler, "turn on the scheduler"));
+  } else if (!st.job_active) {
+    pill.innerHTML = `<span class="pill err">Scheduler job missing</span>`;
+    box.hidden = false;
+    box.classList.add("err");
+    box.innerHTML = `<div>The <code>soclistening-collect</code> cron job is missing or paused in the database. Run <code>npm run db:push</code> again, or check Database &gt; Cron in the Supabase dashboard.</div>`;
+  } else if (checkedMin === null || checkedMin > 15) {
+    pill.innerHTML = `<span class="pill warn">Waiting for first check</span>`;
+    box.hidden = false;
+    box.innerHTML = `<div>The scheduler is set up but ${checkedMin === null ? "hasn't checked in yet" : `last checked in ${Math.round(checkedMin)} minutes ago`}. It checks every 5 minutes.
+      If this doesn't change within 10 minutes, open the Logs tab, or Supabase Dashboard &gt; Database &gt; Cron &gt; soclistening-collect for the job history.</div>`;
+  } else {
+    pill.innerHTML = `<span class="pill ok" title="The scheduler checks every 5 minutes whether a run is due">Scheduler active · checked ${timeAgo(st.last_cron_at)}</span>`;
+  }
+}
+
+async function enableScheduler() {
+  must(await sb.rpc("enable_scheduler", { p_project_url: cfg.supabaseUrl }));
+  toast("Scheduler turned on. It checks every 5 minutes.");
+  await loadSchedulerStatus();
+}
+
+// ------------------------------------------------------------------ clear collected data
+$("#clear-data").addEventListener("click", guard(async () => {
+  const keepStarred = $("#clear-keep-starred").checked;
+  const clearHistory = $("#clear-history").checked;
+  let q = sb.from("mentions").select("id", { count: "exact", head: true });
+  if (keepStarred) q = q.eq("starred", false);
+  const { count } = must(await q) ?? {};
+  const what = `${fmt.format(count ?? 0)} mention(s)${keepStarred ? " (starred ones are kept)" : ""}${clearHistory ? ", plus all run history and logs" : ""}`;
+  const typed = prompt(`This permanently deletes ${what}.\n\nKeywords, channels, websites, settings and members are kept.\n\nType DELETE to confirm.`);
+  if (typed === null) return;
+  if (typed.trim() !== "DELETE") throw new AppError("Nothing was deleted: the confirmation text didn't match DELETE.");
+  const btn = $("#clear-data");
+  btn.disabled = true;
+  try {
+    const r = must(await sb.rpc("clear_collected_data", { p_keep_starred: keepStarred, p_clear_history: clearHistory }));
+    toast(`Deleted ${fmt.format(r.mentions)} mention(s)${clearHistory ? `, ${fmt.format(r.runs)} run(s) and ${fmt.format(r.logs)} log entries` : ""}.`);
+    clearError();
+    await Promise.all([loadRuns(), loadSettings()]);
+  } finally {
+    btn.disabled = false;
+  }
+}, "clear collected data"));
 
 // ------------------------------------------------------------------ sites we collect from
 async function renderSites() {
@@ -816,12 +1015,8 @@ function renderRunStatus() {
   const btn = $("#run-now");
   btn.disabled = running;
   btn.textContent = running ? "Collecting…" : "Run now";
-  const interval = state.settings?.interval_minutes ?? 0;
-  let next = "auto-run off";
-  if (interval > 0) {
-    const at = last ? new Date(new Date(last.started_at).getTime() + interval * 60_000) : new Date();
-    next = at <= new Date() ? "next run within 5 min" : `next ~${at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
-  }
+  const nextAt = state.settings ? nextScheduledRun(state.settings, last ? new Date(last.started_at) : null) : null;
+  const next = !nextAt ? "auto-run off" : nextAt <= new Date() ? "next run within 5 min" : `next ${formatWhen(nextAt)}`;
   $("#run-status").textContent = running ? "" :
     [last ? `Last run ${timeAgo(last.started_at)}${last.new_mentions ? ` · ${last.new_mentions} new` : ""}` : "", next].filter(Boolean).join(" · ");
   renderRunAlert();

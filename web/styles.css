@@ -222,3 +222,15 @@ fieldset { border: 0; padding: 0; margin: 0; display: contents; }
 .tbl.sites code { font-size: 11px; }
 .tbl.sites tr.group td { background: var(--bg); padding-top: 12px; }
 .small { font-size: 11px; }
+
+/* ---------- schedule & clear data ---------- */
+.time-list { display: inline-flex; flex-wrap: wrap; gap: 6px; vertical-align: middle; }
+.time-chip { display: inline-flex; align-items: center; gap: 2px; border: 1px solid var(--border); border-radius: 6px; padding: 2px 4px 2px 6px; background: var(--surface-1); }
+.time-chip input { border: 0; padding: 3px 2px; width: auto; }
+.time-chip button { background: none; border: 0; cursor: pointer; color: var(--text-secondary); font-size: 15px; line-height: 1; padding: 0 4px; }
+.daily-box { display: flex; flex-direction: column; gap: 12px; }
+.daily-box label { display: block; }
+#sched-next { margin: 0; }
+.danger-card { border-color: var(--neg); }
+.danger-card h3 { color: var(--err-ink); }
+.clear-options { display: flex; gap: 20px; flex-wrap: wrap; margin: 4px 0 14px; }
