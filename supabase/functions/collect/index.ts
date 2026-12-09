@@ -206,7 +206,7 @@ async function handle(req: Request): Promise<Response> {
   }
 
   log.withRun(run.id).info("run", `Run requested (${isCron ? "schedule" : `manual, by ${userEmail}`})`, { keyword_id: keywordId });
-  const ctx: Ctx = { fetch, env, userAgent: env.SOCLISTEN_USER_AGENT || "SocListening/1.0 (keyword monitor)" };
+  const ctx: Ctx = { fetch, env, userAgent: env.SOCLISTEN_USER_AGENT || "REstackForecaster/1.0 (keyword monitor)" };
   EdgeRuntime.waitUntil(runCollection(supabaseStore(db), ctx, { runId: run.id, keywordId, budgetMs: BUDGET_MS, log }));
   return json({ started: true, run_id: run.id }, 202);
 }

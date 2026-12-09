@@ -43,7 +43,7 @@ async function authFetch(input, init = {}) {
     const headers = new Headers(init.headers ?? (input instanceof Request ? input.headers : undefined));
     const sent = (headers.get("Authorization") ?? "").replace(/^Bearer\s+/i, "");
     if (jwtRole(sent) !== "authenticated") {
-      console.warn("[SocListening] Request was missing the sign-in token; attaching it:", url.split("?")[0]);
+      console.warn("[Forecaster] Request was missing the sign-in token; attaching it:", url.split("?")[0]);
       headers.set("Authorization", `Bearer ${currentToken}`);
       init = { ...init, headers };
     }
@@ -134,7 +134,7 @@ function toast(msg) {
 function showError(err, context = "") {
   const message = err?.message ?? String(err);
   const details = { ...(context ? { while: context } : {}), ...(err?.details ?? {}), ...(err?.stack ? { stack: err.stack } : {}) };
-  console.error(`[SocListening] ${context || "Error"}:`, message, details);
+  console.error(`[Forecaster] ${context || "Error"}:`, message, details);
   $("#error-title").textContent = context ? `Couldn't ${context}` : "Something went wrong";
   $("#error-text").textContent = message;
   const hasDetails = Object.keys(details).length > (context ? 1 : 0);
@@ -240,7 +240,7 @@ async function onSession(session) {
   if (!me) {
     // No team yet (e.g. accounts created before the database was set up): the first person in becomes admin.
     const { data: claimed, error } = await sb.rpc("claim_first_admin");
-    if (error) console.warn("[SocListening] claim_first_admin failed:", error.message);
+    if (error) console.warn("[Forecaster] claim_first_admin failed:", error.message);
     if (claimed) {
       toast("You're the first member, so you've been made admin.");
       ({ data: me } = await sb.from("members").select("role").eq("user_id", session.user.id).maybeSingle());
@@ -716,7 +716,7 @@ async function loadCatalogue() {
     state.catalogueError = null;
   } catch (err) {
     state.catalogueError = err.message;
-    console.warn("[SocListening] Could not load channel status from the collect function:", err.message, err.details);
+    console.warn("[Forecaster] Could not load channel status from the collect function:", err.message, err.details);
   }
   const box = $("#catalogue-error");
   box.hidden = !state.catalogueError;

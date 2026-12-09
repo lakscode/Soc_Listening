@@ -251,7 +251,7 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
 
 /** Slack / Teams compatible {"text": …} message summarising new mentions. */
 async function notify(ctx: Ctx, url: string, rows: MentionRow[], terms: Map<number, string>, log: Logger) {
-  const lines = [`*${rows.length} new mention(s)* from REstack Social Listening`];
+  const lines = [`*${rows.length} new mention(s)* from REstack Forecaster`];
   for (const r of rows.slice(0, 10)) {
     lines.push(`• [${terms.get(r.keyword_id) ?? ""}] ${BY_KEY.get(r.source)?.label ?? r.source}: ${r.title.slice(0, 140)} <${r.url}>`);
   }

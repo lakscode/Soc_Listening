@@ -1,6 +1,6 @@
-# REstack Social Listening (Supabase)
+# REstack Forecaster (Supabase)
 
-REstack Social Listening watches social channels, news outlets and websites for the keywords your team sets up. It stores every mention, removes duplicates, scores sentiment and shows everything on a shared dashboard. It runs entirely on Supabase, so there is no server for you to host.
+REstack Forecaster watches social channels, news outlets and websites for the keywords your team sets up. It stores every mention, removes duplicates, scores sentiment and shows everything on a shared dashboard. It runs entirely on Supabase, so there is no server for you to host.
 
 | Piece | Supabase feature |
 |---|---|
