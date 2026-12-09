@@ -271,3 +271,33 @@ optgroup { font-style: normal; font-weight: 600; }
 #wl-dialog label:not(.check) { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 #wl-dialog .actions { display: flex; justify-content: flex-end; gap: 8px; }
 .list-tags { margin-top: 3px; display: flex; flex-wrap: wrap; gap: 4px; }
+.filters .wl-filter { font-weight: 600; max-width: 280px; }
+.wl-pick .check { display: inline-flex; align-items: center; gap: 6px; }
+.wl-pick .switch { display: inline-block; }
+.pill.match { background: transparent; border: 1px solid var(--border); color: var(--text-secondary); }
+button.pill.match { cursor: pointer; font: inherit; font-size: 12px; }
+button.pill.match:hover { color: var(--text-primary); border-color: var(--text-secondary); }
+.tbl.watch td.kws { max-width: 220px; }
+.w-md { width: 200px; }
+#wl-auto-form label[data-wl-mode="interval"] { display: block; }
+#wl-auto-form .actions { align-items: center; flex-wrap: wrap; }
+#wl-sched-mode { align-self: flex-start; }
+
+/* ---------- busy feedback ---------- */
+.busy-bar { position: fixed; top: 0; left: 0; right: 0; height: 3px; z-index: 1000; overflow: hidden; opacity: 0; transition: opacity .15s; pointer-events: none; }
+.busy-bar.on { opacity: 1; }
+.busy-bar::before { content: ""; position: absolute; top: 0; bottom: 0; width: 35%; background: var(--brand); border-radius: 2px; animation: busy-slide 1.1s ease-in-out infinite; }
+@keyframes busy-slide { from { left: -35%; } to { left: 100%; } }
+html.busy, html.busy * { cursor: progress; }
+.is-busy { pointer-events: none; opacity: .8; }
+button.is-busy::after {
+  content: ""; display: inline-block; width: .8em; height: .8em; margin-left: .5em; vertical-align: -.1em;
+  border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: busy-spin .7s linear infinite;
+}
+@keyframes busy-spin { to { transform: rotate(360deg); } }
+.switch:has(input.is-busy) span { opacity: .5; }
+@media (prefers-reduced-motion: reduce) {
+  .busy-bar::before { animation: none; left: 0; width: 100%; opacity: .6; }
+  button.is-busy::after { animation-duration: 2s; }
+}
+#wl-auto-form .send-now { border-top: 1px solid var(--border); padding-top: 14px; display: flex; flex-direction: column; gap: 8px; }

@@ -64,10 +64,12 @@ export function parseExcludes(exclude: string): string[] {
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Case-insensitive whole-word / phrase match. */
-export function containsTerm(text: string, term: string): boolean {
+export function containsTerm(text: string, term: string, plurals = false): boolean {
   const t = term.trim().replace(/^"|"$/g, "");
   if (!t) return false;
-  return new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRe(t)}(?![\\p{L}\\p{N}_])`, "iu").test(text || "");
+  // plurals: also accept the term followed by "s"/"es" (acquisition → acquisitions, merger → mergers).
+  const tail = plurals && /\p{L}$/u.test(t) ? "(?:e?s)?" : "";
+  return new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRe(t)}${tail}(?![\\p{L}\\p{N}_])`, "iu").test(text || "");
 }
 
 export function isExcluded(text: string, excludes: string[]): boolean {
@@ -86,6 +88,20 @@ export function snippetAround(text: string, term: string, radius = 160): string 
 export function quoted(term: string): string {
   const t = term.trim();
   return t.includes(" ") && !t.startsWith('"') ? `"${t}"` : t;
+}
+
+/**
+ * Search query for a term that must appear with at least one of `anyOf`:  "Acme Corp" (merger OR "funding round").
+ * Used for channels whose search supports OR; `or` is the operator (YouTube uses "|").
+ */
+export function anyQuery(term: string, anyOf: string[] = [], or = " OR "): string {
+  const alts = anyOf.map((t) => t.trim()).filter(Boolean).map((t) => (t.includes(" ") ? `"${t.replace(/"/g, "")}"` : t));
+  return alts.length ? `${quoted(term)} (${alts.join(or)})` : quoted(term);
+}
+
+/** The keywords (topics) a text contains, honouring each keyword's own exclusions. */
+export function matchTopics(text: string, topics: Array<{ term: string; exclude?: string }>): string[] {
+  return topics.filter((t) => containsTerm(text, t.term, true) &&!isExcluded(text, parseExcludes(t.exclude ?? ""))).map((t) => t.term);
 }
 
 // ---------------------------------------------------------------- sentiment

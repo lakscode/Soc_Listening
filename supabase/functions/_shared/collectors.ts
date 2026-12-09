@@ -1,6 +1,6 @@
 // One collector per channel. Each turns a keyword into a list of Items.
 import { pageTitle, parseFeed } from "./feed.ts";
-import { containsTerm, digest, quoted, snippetAround, stripHtml, toIso, truncate } from "./text.ts";
+import { anyQuery, containsTerm, digest, quoted, snippetAround, stripHtml, toIso, truncate } from "./text.ts";
 
 export interface Item {
   url: string;
@@ -34,7 +34,8 @@ export interface Collector {
   filterLocally?: boolean;
   /** Rate-limited APIs whose calls queue one after another; the runner gives them their own lane. */
   serial?: boolean;
-  search(ctx: Ctx, term: string): Promise<Item[]>;
+  /** anyOf: keywords that should appear with the term; channels whose search supports OR put them in the query. */
+  search(ctx: Ctx, term: string, anyOf?: string[]): Promise<Item[]>;
 }
 
 // ---------------------------------------------------------------- http helpers
@@ -72,8 +73,8 @@ const googleNews: Collector = {
   key: "google_news", label: "Google News", category: "news", requires: [],
   site: "news.google.com", endpoint: "https://news.google.com/rss/search",
   description: "Google News search RSS. Free, no key.",
-  async search(ctx, term) {
-    const res = await get(ctx, `https://news.google.com/rss/search?${qs({ q: quoted(term), hl: "en-US", gl: "US", ceid: "US:en" })}`);
+  async search(ctx, term, anyOf = []) {
+    const res = await get(ctx, `https://news.google.com/rss/search?${qs({ q: anyQuery(term, anyOf), hl: "en-US", gl: "US", ceid: "US:en" })}`);
     return parseFeed(await res.text()).map((e) => ({
       url: e.link, title: e.title, snippet: truncate(stripHtml(e.summary)),
       sourceName: e.sourceName || "Google News", publishedAt: toIso(e.published),
@@ -95,8 +96,8 @@ const bingNews: Collector = {
   key: "bing_news", label: "Bing News", category: "news", requires: [],
   site: "bing.com/news", endpoint: "https://www.bing.com/news/search?format=rss",
   description: "Bing News search RSS. Free, no key.",
-  async search(ctx, term) {
-    const res = await get(ctx, `https://www.bing.com/news/search?${qs({ q: quoted(term), format: "rss", qft: 'sortbydate="1"' })}`);
+  async search(ctx, term, anyOf = []) {
+    const res = await get(ctx, `https://www.bing.com/news/search?${qs({ q: anyQuery(term, anyOf), format: "rss", qft: 'sortbydate="1"' })}`);
     return parseFeed(await res.text()).map((e) => ({
       url: unwrapBing(e.link), title: e.title, snippet: truncate(stripHtml(e.summary)),
       sourceName: e.sourceName || "Bing News", publishedAt: toIso(e.published),
@@ -112,10 +113,10 @@ const gdelt: Collector = {
   key: "gdelt", label: "GDELT (global news)", category: "news", requires: [], serial: true,
   site: "gdeltproject.org (worldwide online news)", endpoint: "https://api.gdeltproject.org/api/v2/doc/doc",
   description: "GDELT DOC 2.0: worldwide online news in 65 languages. Free, no key; rate-limited.",
-  search(ctx, term) {
+  search(ctx, term, anyOf = []) {
     const job = gdeltChain.then(async () => {
       const url = `https://api.gdeltproject.org/api/v2/doc/doc?${qs({
-        query: quoted(term), mode: "artlist", format: "json", maxrecords: "75", sort: "datedesc", timespan: "7d",
+        query: anyQuery(term, anyOf), mode: "artlist", format: "json", maxrecords: "75", sort: "datedesc", timespan: "7d",
       })}`;
       for (let attempt = 0; ; attempt++) {
         const wait = 5500 - (Date.now() - gdeltLast);
@@ -151,8 +152,8 @@ const newsApi: Collector = {
   key: "newsapi", label: "NewsAPI", category: "news", requires: ["NEWSAPI_KEY"],
   site: "newsapi.org (80,000+ news sources)", endpoint: "https://newsapi.org/v2/everything",
   description: "80,000+ news sources via newsapi.org. Needs NEWSAPI_KEY.",
-  async search(ctx, term) {
-    const res = await get(ctx, `https://newsapi.org/v2/everything?${qs({ q: quoted(term), sortBy: "publishedAt", pageSize: "50", language: "en" })}`,
+  async search(ctx, term, anyOf = []) {
+    const res = await get(ctx, `https://newsapi.org/v2/everything?${qs({ q: anyQuery(term, anyOf), sortBy: "publishedAt", pageSize: "50", language: "en" })}`,
       { headers: { "X-Api-Key": ctx.env.NEWSAPI_KEY! } });
     const data = await res.json();
     return (data.articles ?? []).map((a: Record<string, any>) => ({
@@ -177,7 +178,7 @@ const reddit: Collector = {
   key: "reddit", label: "Reddit", category: "social", requires: ["REDDIT_CLIENT_ID", "REDDIT_CLIENT_SECRET"],
   site: "reddit.com", endpoint: "https://oauth.reddit.com/search",
   description: "Reddit site-wide search, newest first. Needs REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET (free app at reddit.com/prefs/apps).",
-  async search(ctx, term) {
+  async search(ctx, term, anyOf = []) {
     const token = await cachedToken("reddit", async () => {
       const res = await get(ctx, "https://www.reddit.com/api/v1/access_token", {
         method: "POST",
@@ -190,7 +191,7 @@ const reddit: Collector = {
       const body = await res.json();
       return { token: body.access_token, ttl: body.expires_in ?? 3600 };
     });
-    const res = await get(ctx, `https://oauth.reddit.com/search?${qs({ q: quoted(term), sort: "new", limit: "50", raw_json: "1" })}`,
+    const res = await get(ctx, `https://oauth.reddit.com/search?${qs({ q: anyQuery(term, anyOf), sort: "new", limit: "50", raw_json: "1" })}`,
       { headers: { Authorization: `Bearer ${token}` } });
     const data = await res.json();
     return (data?.data?.children ?? []).map(({ data: p }: { data: Record<string, any> }) => ({
@@ -276,9 +277,9 @@ const youtube: Collector = {
   key: "youtube", label: "YouTube", category: "social", requires: ["YOUTUBE_API_KEY"],
   site: "youtube.com", endpoint: "https://www.googleapis.com/youtube/v3/search",
   description: "Newest matching videos via YouTube Data API v3. Needs YOUTUBE_API_KEY.",
-  async search(ctx, term) {
+  async search(ctx, term, anyOf = []) {
     const res = await get(ctx, `https://www.googleapis.com/youtube/v3/search?${qs({
-      part: "snippet", q: quoted(term), type: "video", order: "date", maxResults: "25", key: ctx.env.YOUTUBE_API_KEY!,
+      part: "snippet", q: anyQuery(term, anyOf, " | "), type: "video", order: "date", maxResults: "25", key: ctx.env.YOUTUBE_API_KEY!,
     })}`);
     return ((await res.json()).items ?? []).map((v: Record<string, any>) => ({
       url: `https://www.youtube.com/watch?v=${v.id?.videoId}`, title: stripHtml(v.snippet?.title),
@@ -292,9 +293,9 @@ const x: Collector = {
   key: "x", label: "X (Twitter)", category: "social", requires: ["X_BEARER_TOKEN"],
   site: "x.com", endpoint: "https://api.twitter.com/2/tweets/search/recent",
   description: "Recent posts via X API v2 recent search. Needs X_BEARER_TOKEN (paid tier).",
-  async search(ctx, term) {
+  async search(ctx, term, anyOf = []) {
     const res = await get(ctx, `https://api.twitter.com/2/tweets/search/recent?${qs({
-      query: `${quoted(term)} -is:retweet`, max_results: "50", "tweet.fields": "created_at,author_id",
+      query: `${anyQuery(term, anyOf)} -is:retweet`, max_results: "50", "tweet.fields": "created_at,author_id",
       expansions: "author_id", "user.fields": "username",
     })}`, { headers: { Authorization: `Bearer ${ctx.env.X_BEARER_TOKEN}` } });
     const data = await res.json();

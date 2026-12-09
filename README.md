@@ -106,18 +106,59 @@ For a period of 7, 30 or 90 days, each company shows:
 
 - mentions, and the change against the previous period of the same length;
 - a daily sparkline and the sentiment split;
-- *deal news*: stories collected for the topic keywords (acquisitions, funding, IPO…) that name the company;
+- its top keywords: which of your keywords its stories contained, and how often;
 - its busiest channel and its last mention.
 
 **Named watchlists.** Pick a list at the top of the tab, or *All companies*. **New watchlist** creates a list, optionally starting with the companies currently shown. **Rename** changes a list's name and description, and **Delete** removes the list but keeps its companies. A company can be on several lists. Adding a name that is already tracked puts that company on the current list; a new name creates the company. **Remove** on a row takes a company off the current list. In *All companies*, **Delete** stops tracking it. **Run this watchlist** collects only the active companies on that list. The run history shows which list ran. Migration `20261209000008_named_watchlists.sql` turns the seeded companies into the list "Real estate companies".
 
-**Mentions** opens the dashboard filtered to the company, and the deal-news count opens the dashboard searching for its name. The Keywords tab now lists topics only. The dashboard's keyword filter groups topics and companies.
+**Choosing a list everywhere.** The list you pick on the Watchlist tab or in the Dashboard's watchlist dropdown is shared. The dashboard then shows only that list's mentions. **Run now** in the header becomes **Run watchlist** and collects only that list. Choose *All watchlists* to see everything; **Run now** then collects the companies on active lists.
+
+**Active and paused lists.** Each list has an *Active* switch. Scheduled runs and *Run everything* collect the companies on at least one active list. Companies only on paused lists, or on no list, are skipped. Running a paused list yourself still collects it. Migration `20261209000009_watchlist_filter_and_enabled.sql` adds this, through `collection_keywords()` and a `watchlist_id` filter in `filtered_mentions()`.
+
+**Mentions** opens the dashboard filtered to the company. A keyword chip opens that company's stories containing the keyword.
+
+**Companies are collected only with your keywords.** A story is stored only when it names a watchlist company *and* contains at least one active keyword from the Keywords tab (for example *acquisition* or *funding round*). General company news is not collected, and keywords are not searched on their own.
+- Google News, Bing News, GDELT, NewsAPI, Reddit, YouTube and X search for `"Company" (keyword OR keyword …)`.
+- Hacker News, Mastodon, Bluesky and your website feeds search for the company, and the app keeps only results containing a keyword.
+- Each mention records the keywords it matched (`mentions.matched`). These show as chips on the dashboard and in exports.
+- A keyword's exclusions stop it from counting in a story.
+- With no active keywords, runs collect nothing.
+
+Migration `20261209000010_company_with_keywords.sql` adds this.
 
 ## Schedule and clearing data
 
 - **Schedule** (Settings): choose *Off*, *Every few minutes* (5 to 1440), or *Daily at set times*, with one or more times in a chosen time zone. Daylight-saving changes are handled. pg_cron checks every 5 minutes whether a run is due, so runs start within about 5 minutes of the set time. If a daily time is missed, for example while the project was paused, it is made up if the scheduler checks in within 6 hours.
 - **Scheduler status** (next to the Schedule heading) shows whether the scheduler is set up and when it last checked in.
 - **Clear collected data** (admins only, at the bottom of Settings) permanently deletes collected mentions. You can keep starred mentions, and also clear the run history and logs. Keywords, channels, websites, settings and members are kept. You confirm by typing DELETE, and the clearing is recorded in the Logs tab.
+
+## Watchlist schedules and email
+
+On the Watchlist tab, choose a list. Its **Schedule & email** card sets:
+
+- **Schedule:** *Off*, *Repeat* (every 30 minutes to 24 hours), or *Daily at set times* in a time zone. pg_cron checks every 5 minutes. When several schedules are due, the list that has waited longest runs first and the others follow on the next ticks. Only one run happens at a time. Paused lists don't run on their schedule. The global schedule in Settings still applies to all active lists; set it to *Off* if you only want per-list schedules.
+- **Email new stories to:** comma-separated addresses, up to 50. After each run of the list, scheduled or *Run this watchlist*, that finds new stories, recipients get one email:
+  - **Subject:** the list name, the number of new stories and the companies covered.
+  - **Summary:** 2-3 lines covering how many stories, from how many sources, the most covered companies, the top keywords and the tone.
+  - **Stories:** each new headline linked to the article, grouped by company, with source, date and matched keywords.
+
+  Runs that find nothing send no email. The run history shows each run's email outcome. **Send test email** sends a sample built from the list's stories of the last 7 days. **Send email now** emails the list's stories right away, for one of these periods: *new since the last email* (or the last 7 days if the list has never emailed), the last 24 hours, the last 7 days or the last 30 days. If there's nothing to send, nothing is sent. Each list remembers when it last emailed (`watchlists.last_email_at`, migration `20261209000013`), so *new since the last email* skips stories already sent, whether by a scheduled digest or a manual send.
+
+Emails are sent through **Microsoft 365** (Microsoft Graph `sendMail`, app-only). One-time setup by a Microsoft 365 admin:
+
+1. In Microsoft Entra admin center, go to **App registrations** > **New registration**. Name it, for example, "REstack Forecaster mail". Choose single tenant.
+2. Under **API permissions** > **Add** > **Microsoft Graph** > **Application permissions**, add **Mail.Send**. Then click **Grant admin consent**.
+3. Under **Certificates & secrets**, create a **client secret** and copy its value.
+4. Choose the sending mailbox, for example a shared mailbox `forecaster@restack.com`. Mail.Send as an application permission can send as any mailbox in the tenant. To restrict it to this mailbox, an Exchange admin can add an [application access policy](https://learn.microsoft.com/graph/auth-limit-mailbox-access) or an RBAC for Applications scope.
+5. Enter the details in the app: **Settings > Email (Microsoft 365)**. This is admin only. Enter the tenant ID, the application (client) ID, the client secret and the sending mailbox. The client secret is stored encrypted in Supabase Vault (`forecaster_m365_client_secret`) and is never shown again. To replace it, paste a new one; leave the field blank to keep the stored one. Alternatively, set function secrets, which take precedence over the in-app settings. A redeploy isn't needed:
+
+   ```bash
+   npx supabase secrets set M365_TENANT_ID=<tenant id> M365_CLIENT_ID=<application (client) id>      M365_CLIENT_SECRET=<secret value> M365_SENDER=forecaster@restack.com APP_URL=https://forecaster-khaki.vercel.app
+   ```
+
+The Watchlist card shows *Email on · sends from …* once the four `M365_*` secrets are set. Client secrets expire; when one does, emails fail with "Microsoft sign-in failed". The failure is shown in the run history and the Logs tab. Create a new secret and set `M365_CLIENT_SECRET` again.
+
+Migration `20261209000011_watchlist_schedule_email.sql` adds the schedule and recipient columns.
 
 ## Logs and errors
 

@@ -146,8 +146,42 @@ function clearError() { $("#error-banner").hidden = true; }
 $("#error-close").addEventListener("click", clearError);
 
 // Wrap UI handlers so every failure is shown, with what the user was trying to do.
+// ------------------------------------------------------------------ busy feedback
+// Every action goes through guard(), which shows a top progress bar while it runs and a spinner on the
+// button (or switch) that started it, and ignores repeat clicks on that control until it finishes.
+// Background refreshes (contexts starting with "refresh") stay quiet.
+let busyCount = 0;
+let busyTimer;
+function setBusy(delta) {
+  busyCount = Math.max(0, busyCount + delta);
+  const on = busyCount > 0;
+  clearTimeout(busyTimer);
+  if (on) busyTimer = setTimeout(() => $("#busy-bar").classList.add("on"), 120); // no flicker for instant actions
+  else $("#busy-bar").classList.remove("on");
+  document.documentElement.classList.toggle("busy", on);
+  document.body.setAttribute("aria-busy", String(on));
+}
+function triggerOf(e) {
+  if (!(e instanceof Event)) return null;
+  if (e.type === "submit") return e.submitter ?? e.target.querySelector("button:not([type=button])");
+  return e.target instanceof Element ? e.target.closest("button, input[type=checkbox]") : null;
+}
 const guard = (fn, context = "") => async (...args) => {
-  try { await fn(...args); } catch (err) { showError(err, context); }
+  const quiet = context.startsWith("refresh");
+  const el = quiet ? null : triggerOf(args[0]);
+  if (el?.classList.contains("is-busy")) return; // still working on the previous click
+  if (!quiet) setBusy(1);
+  el?.classList.add("is-busy");
+  el?.setAttribute("aria-busy", "true");
+  try {
+    await fn(...args);
+  } catch (err) {
+    showError(err, context);
+  } finally {
+    if (!quiet) setBusy(-1);
+    el?.classList.remove("is-busy");
+    el?.removeAttribute("aria-busy");
+  }
 };
 
 window.addEventListener("error", (e) => showError(e.error ?? new Error(e.message), "run the dashboard"));
@@ -183,6 +217,7 @@ const sourceLabel = (key) => state.sources.find((s) => s.key === key)?.label ?? 
 function filters() {
   const f = {};
   if ($("#f-keyword").value) f.keyword_id = Number($("#f-keyword").value);
+  if (currentList()) f.watchlist_id = currentList().id;
   if ($("#f-source").value) f.source = $("#f-source").value;
   if ($("#f-sentiment").value) f.sentiment = $("#f-sentiment").value;
   if ($("#f-q").value.trim()) f.q = $("#f-q").value.trim();
@@ -395,6 +430,7 @@ function mentionHtml(m) {
       <a class="m-title" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(m.title)}</a>
       <div class="m-meta">
         <span class="pill kw">${esc(m.keywords?.term)}</span>
+        ${(m.matched ?? []).map((t) => `<span class="pill match" title="Keyword in this story">${esc(t)}</span>`).join("")}
         <b>${esc(sourceLabel(m.source))}</b>
         ${m.source_name && m.source_name !== sourceLabel(m.source) ? `<span>${esc(m.source_name)}</span>` : ""}
         ${m.author ? `<span>${esc(m.author)}</span>` : ""}
@@ -467,9 +503,10 @@ $("#export").addEventListener("click", guard(async () => {
       rows.push(...data);
       if (data.length < 1000) break;
     }
-    const cols = ["ts", "keyword", "source", "source_name", "author", "title", "url", "snippet", "sentiment_label", "sentiment", "starred"];
+    const cols = ["ts", "keyword", "matched_keywords", "source", "source_name", "author", "title", "url", "snippet", "sentiment_label", "sentiment", "starred"];
     downloadCsv("mentions", cols, rows.map((m) => cols.map((c) =>
-      c === "keyword" ? m.keywords?.term : c === "source" ? sourceLabel(m.source) : m[c])));
+      c === "keyword" ? m.keywords?.term : c === "matched_keywords" ? (m.matched ?? []).join("; ")
+        : c === "source" ? sourceLabel(m.source) : m[c])));
     if (rows.length >= 20000) toast("Exported the newest 20,000 mentions");
   } finally {
     btn.disabled = false;
@@ -490,9 +527,10 @@ window.addEventListener("resize", () => state.stats && renderDaily(state.stats.d
 function fillFilterOptions() {
   const kwSel = $("#f-keyword"), srcSel = $("#f-source");
   const kv = kwSel.value, sv = srcSel.value;
-  const opts = (kind) => state.keywords.filter((k) => (k.kind ?? "topic") === kind)
+  const l = currentList();
+  const opts = (kind) => state.keywords.filter((k) => (k.kind ?? "topic") === kind && (!l || l.ids.has(k.id)))
     .map((k) => `<option value="${k.id}">${esc(k.term)}</option>`).join("");
-  const topics = opts("topic"), companies = opts("company");
+  const topics = l ? "" : opts("topic"), companies = opts("company");
   kwSel.innerHTML = `<option value="">All keywords &amp; companies</option>`
     + (topics ? `<optgroup label="Topics">${topics}</optgroup>` : "")
     + (companies ? `<optgroup label="Watchlist companies">${companies}</optgroup>` : "");
@@ -508,18 +546,30 @@ const currentList = () => watch.lists.find((l) => String(l.id) === watch.listId)
 const listName = (id) => watch.lists.find((l) => l.id === id)?.name ?? `list #${id}`;
 
 async function loadWatchlists() {
-  watch.lists = must(await sb.from("watchlists").select("id, name, description, watchlist_companies(count)").order("name"));
+  watch.lists = must(await sb.from("watchlists").select("id, name, description, enabled, schedule_mode, interval_minutes, daily_times, timezone, email_to, last_email_at, watchlist_companies(keyword_id)").order("name"))
+    .map((l) => ({ ...l, ids: new Set((l.watchlist_companies ?? []).map((c) => c.keyword_id)) }));
   if (watch.listId !== "all" && !currentList()) watch.listId = watch.lists[0] ? String(watch.lists[0].id) : "all";
-  const sel = $("#wl-select");
-  sel.innerHTML = watch.lists.map((l) =>
-    `<option value="${l.id}">${esc(l.name)} (${fmt.format(l.watchlist_companies?.[0]?.count ?? 0)})</option>`).join("")
+  renderListPickers();
+}
+
+/** The chosen list is shared: Watchlist tab picker, dashboard filter and the Run now button all follow it. */
+function renderListPickers() {
+  const label = (l) => `${esc(l.name)} (${fmt.format(l.ids.size)})${l.enabled ? "" : " · paused"}`;
+  $("#wl-select").innerHTML = watch.lists.map((l) => `<option value="${l.id}">${label(l)}</option>`).join("")
     + `<option value="all">All companies</option>`;
-  sel.value = watch.listId;
+  $("#f-watchlist").innerHTML = `<option value="all">All watchlists</option>`
+    + watch.lists.map((l) => `<option value="${l.id}">${label(l)}</option>`).join("");
+  $("#wl-select").value = $("#f-watchlist").value = watch.listId;
   const l = currentList();
   $("#wl-desc").textContent = l ? l.description : "Every tracked company, whatever list it is on";
-  $("#wl-rename").disabled = $("#wl-delete").disabled = !l;
+  $("#wl-rename").disabled = $("#wl-delete").disabled = $("#wl-enabled").disabled = !l;
+  $("#wl-enabled").checked = l ? l.enabled : true;
+  $("#wl-enabled-label").textContent = !l ? "Active" : l.enabled ? "Active" : "Paused";
+  fillFilterOptions();
+  renderRunStatus();
+  renderAutoForm();
   $("#wl-run").textContent = l ? "Run this watchlist" : "Run everything";
-  $("#wl-run").title = l ? `Collect mentions for the active companies on "${l.name}" only` : "Collect every keyword and company";
+  $("#wl-run").title = l ? `Collect mentions for the active companies on "${l.name}" only` : "Collect the companies on every active watchlist";
   $("#w-add-target").textContent = l ? `to "${l.name}"` : "";
 }
 
@@ -531,6 +581,7 @@ async function reloadKeywordList() {
 
 async function loadWatchlist() {
   await loadWatchlists();
+  if (!auto.email) loadEmailStatus();
   const l = currentList();
   watch.rows = must(await sb.rpc("watchlist_stats", { p_days: watch.days, p_watchlist_id: l ? l.id : null })) ?? [];
   $("#w-companies").innerHTML = state.keywords.filter((k) => k.kind === "company")
@@ -597,7 +648,10 @@ function renderWatchlist() {
   $("#w-t-active").textContent = `${rows.filter((r) => r.enabled).length} active`;
   $("#w-t-total").textContent = fmt.format(total);
   $("#w-t-change").textContent = `${trendText(total, previous)} vs previous ${watch.days} days`;
-  $("#w-t-deals").textContent = fmt.format(sum("deal_mentions"));
+  const kwTotals = new Map();
+  rows.forEach((r) => (r.keywords ?? []).forEach((k) => kwTotals.set(k.term, (kwTotals.get(k.term) ?? 0) + k.n)));
+  const topKw = [...kwTotals].sort((a, b) => b[1] - a[1])[0];
+  $("#w-t-deals").textContent = topKw ? `${topKw[0]} (${fmt.format(topKw[1])})` : "–";
   const top = rows.reduce((a, r) => (r.mentions > (a?.mentions ?? 0) ? r : a), null);
   $("#w-t-top").textContent = top ? `${top.term} (${fmt.format(top.mentions)})` : "–";
   $("#w-count").textContent = `(${rows.length} of ${watch.rows.length})`;
@@ -610,7 +664,8 @@ function renderWatchlist() {
       <td class="num"><b>${fmt.format(r.mentions)}</b><div class="delta" title="${fmt.format(r.previous)} in the previous ${watch.days} days">${trendText(r.mentions, r.previous)}</div></td>
       <td>${sparkline(r.daily)}</td>
       <td>${sentimentCell(r)}</td>
-      <td class="num">${r.deal_mentions ? `<button class="link w-deals" title="Acquisition, funding and IPO stories that name ${esc(r.term)}">${fmt.format(r.deal_mentions)}</button>` : "0"}</td>
+      <td class="kws">${(r.keywords ?? []).map((k) =>
+        `<button class="pill match w-kw" data-term="${esc(k.term)}" title="Show ${esc(r.term)} stories containing &quot;${esc(k.term)}&quot;">${esc(k.term)} ${fmt.format(k.n)}</button>`).join(" ") || '<span class="muted">–</span>'}</td>
       <td>${r.top_source ? esc(sourceLabel(r.top_source)) : '<span class="muted">–</span>'}</td>
       <td>${r.last_mention_at ? `<span title="${esc(r.last_mention_at)}">${timeAgo(r.last_mention_at)}</span>` : '<span class="muted">Not yet</span>'}</td>
       <td><label class="switch" title="Include in collection runs"><input type="checkbox" class="w-on" ${r.enabled ? "checked" : ""}><span></span></label></td>
@@ -653,7 +708,7 @@ $("#w-list").addEventListener("click", guard(async (e) => {
   const row = watch.rows.find((r) => String(r.id) === tr?.dataset.id);
   if (!row) return;
   if (e.target.classList.contains("w-view")) openDashboard({ keywordId: row.id });
-  else if (e.target.classList.contains("w-deals")) openDashboard({ q: row.term });
+  else if (e.target.classList.contains("w-kw")) openDashboard({ keywordId: row.id, q: e.target.dataset.term });
   else if (e.target.classList.contains("w-run")) await startRun(row.id);
   else if (e.target.classList.contains("w-del")) {
     const l = currentList();
@@ -706,18 +761,188 @@ $("#w-form").addEventListener("submit", guard(async (e) => {
 
 $("#w-export").addEventListener("click", () => {
   const cols = ["company", "ticker", "category", "region", "active", `mentions_${watch.days}d`, `previous_${watch.days}d`,
-    "positive", "negative", "deal_news", "busiest_channel", "last_mention"];
+    "positive", "negative", "top_keywords", "busiest_channel", "last_mention"];
   const slug = (currentList()?.name ?? "all-companies").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
   downloadCsv(`watchlist-${slug || "list"}`, cols, visibleWatch().map((r) => [r.term, r.ticker, r.category, r.region, r.enabled ? "yes" : "no",
-    r.mentions, r.previous, r.positive, r.negative, r.deal_mentions, r.top_source ? sourceLabel(r.top_source) : "", r.last_mention_at ?? ""]));
+    r.mentions, r.previous, r.positive, r.negative, (r.keywords ?? []).map((k) => `${k.term} (${k.n})`).join("; "), r.top_source ? sourceLabel(r.top_source) : "", r.last_mention_at ?? ""]));
 });
 
+// Per-list schedule and email digest.
+const auto = { mode: "off", listId: null, email: null };
+const isEmail = (s) => /^[^@,\s]+@[^@,\s]+\.[a-z]{2,}$/i.test(s);
+
+function renderAutoForm() {
+  const l = currentList();
+  $("#wl-auto").hidden = !l;
+  if (!l) return;
+  const f = $("#wl-auto-form").elements;
+  if (auto.listId !== l.id) { // a different list: load its saved values (keep edits while the same list is open)
+    auto.listId = l.id;
+    auto.mode = l.schedule_mode ?? "off";
+    f.interval_minutes.value = String(l.interval_minutes ?? 1440);
+    if (!f.interval_minutes.value) f.interval_minutes.value = "1440";
+    f.daily_times.value = (l.daily_times ?? ["08:00"]).join(", ");
+    const zones = Intl.supportedValuesOf?.("timeZone") ?? ["UTC", "America/Vancouver", "America/Toronto", "America/New_York", "Asia/Kolkata"];
+    const tz = l.schedule_mode !== "daily" && (l.timezone ?? "UTC") === "UTC" ? browserTz : l.timezone;
+    $("#wl-tz").innerHTML = [...new Set(["UTC", tz, browserTz, ...zones])]
+      .map((z) => `<option value="${esc(z)}">${esc(z.replace(/_/g, " "))}${z === browserTz ? " (this device)" : ""}</option>`).join("");
+    f.timezone.value = tz;
+    f.email_to.value = (l.email_to ?? []).join(", ");
+  }
+  $("#wl-auto-name").textContent = `"${l.name}"`;
+  $$("#wl-sched-mode button").forEach((b) => {
+    b.classList.toggle("on", b.dataset.mode === auto.mode);
+    b.setAttribute("aria-checked", String(b.dataset.mode === auto.mode));
+  });
+  $$("[data-wl-mode]").forEach((el) => (el.hidden = el.dataset.wlMode !== auto.mode));
+  renderAutoNext();
+  renderEmailStatus();
+  $("#wl-last-email").textContent = l.last_email_at
+    ? `Last emailed ${new Date(l.last_email_at).toLocaleString()} (${timeAgo(l.last_email_at)}).`
+    : "This list hasn't emailed yet; \"New since the last email\" covers the last 7 days.";
+}
+
+function autoDraft() {
+  const f = $("#wl-auto-form").elements;
+  const times = [...new Set(f.daily_times.value.split(/[,\s]+/).map((t) => t.trim()).filter(Boolean)
+    .map((t) => (/^\d:\d\d$/.test(t) ? `0${t}` : t)))].sort();
+  return {
+    schedule_mode: auto.mode,
+    interval_minutes: Number(f.interval_minutes.value) || 1440,
+    daily_times: times,
+    timezone: f.timezone.value || "UTC",
+    email_to: [...new Set(f.email_to.value.split(/[,;\s]+/).map((e) => e.trim().toLowerCase()).filter(Boolean))],
+  };
+}
+
+function renderAutoNext() {
+  const l = currentList();
+  if (!l) return;
+  const d = autoDraft();
+  const lastCron = state.runs.find((r) => r.watchlist_id === l.id && r.trigger === "cron");
+  const next = d.schedule_mode === "off" ? null : nextScheduledRun(
+    { ...d, daily_times: d.daily_times.filter((t) => /^([01]\d|2[0-3]):[0-5]\d$/.test(t)) },
+    lastCron ? new Date(lastCron.started_at) : null);
+  const desc = d.schedule_mode === "off" ? "No automatic runs for this list. Use Run this watchlist to collect."
+    : d.schedule_mode === "interval" ? `Runs every ${$("#wl-auto-form").elements.interval_minutes.selectedOptions[0]?.textContent}.`
+    : `Runs daily at ${d.daily_times.join(", ") || "?"} (${d.timezone.replace(/_/g, " ")}).`;
+  const paused = !l.enabled && d.schedule_mode !== "off" ? " This list is paused, so it won't run on its schedule until you make it active." : "";
+  $("#wl-next").textContent = desc + (next && !paused ? ` Next run ${next <= new Date() ? "within 5 minutes" : formatWhen(next)}.` : "") + paused;
+}
+
+async function loadEmailStatus() {
+  try {
+    auto.email = await invoke({ action: "email_status" });
+  } catch (err) {
+    auto.email = { error: err.message };
+  }
+  renderEmailStatus();
+}
+function renderEmailStatus() {
+  const el = $("#wl-email-status");
+  const e = auto.email;
+  if (!e) { el.textContent = ""; return; }
+  el.innerHTML = e.error ? `<span class="pill warn" title="${esc(e.error)}">Email status unavailable</span>`
+    : e.configured ? `<span class="pill ok">Email on · sends from ${esc(e.sender)}</span>`
+    : `<span class="pill warn">Email not set up yet</span> <button type="button" class="link" data-goto-email>Set up email</button>`;
+  $("[data-goto-email]", el)?.addEventListener("click", () => {
+    $$(".tab").find((t) => t.dataset.view === "settings").click();
+    setTimeout(() => $("#email-card").scrollIntoView({ behavior: "smooth", block: "start" }), 300);
+  });
+}
+
+$("#wl-sched-mode").addEventListener("click", (e) => {
+  const mode = e.target.closest("[data-mode]")?.dataset.mode;
+  if (mode) { auto.mode = mode; renderAutoForm(); }
+});
+$("#wl-auto-form").addEventListener("input", renderAutoNext);
+$("#wl-auto-form").addEventListener("change", renderAutoNext);
+
+async function saveAuto() {
+  const l = currentList();
+  if (!l) return null;
+  const d = autoDraft();
+  const badTime = d.daily_times.find((t) => !/^([01]\d|2[0-3]):[0-5]\d$/.test(t));
+  if (badTime) throw new AppError(`"${badTime}" isn't a time. Use 24-hour HH:MM, e.g. 08:00 or 17:30.`);
+  if (d.schedule_mode === "daily" && !d.daily_times.length) throw new AppError("Add at least one time of day, e.g. 08:00.");
+  if (d.daily_times.length > 24) throw new AppError("Up to 24 times a day.");
+  const badEmail = d.email_to.find((x) => !isEmail(x));
+  if (badEmail) throw new AppError(`"${badEmail}" doesn't look like an email address.`);
+  if (d.email_to.length > 50) throw new AppError("Up to 50 recipients per list.");
+  const patch = { ...d, daily_times: d.daily_times.length ? d.daily_times : ["08:00"] };
+  must(await sb.from("watchlists").update(patch).eq("id", l.id));
+  Object.assign(l, patch);
+  return l;
+}
+
+$("#wl-auto-form").addEventListener("submit", guard(async (e) => {
+  e.preventDefault();
+  const l = await saveAuto();
+  if (!l) return;
+  $("#wl-auto-form").elements.email_to.value = l.email_to.join(", ");
+  $("#wl-auto-form").elements.daily_times.value = l.daily_times.join(", ");
+  renderAutoNext();
+  $("#wl-auto-msg").textContent = "Saved.";
+  setTimeout(() => ($("#wl-auto-msg").textContent = ""), 2500);
+  if (l.schedule_mode !== "off" && !(await sb.rpc("scheduler_status")).data?.job_active) {
+    toast("Saved. Note: the scheduler isn't running; turn it on in Settings > Schedule.");
+  }
+}, "save the list's schedule and email"));
+
+$("#wl-test-email").addEventListener("click", guard(async () => {
+  const btn = $("#wl-test-email");
+  btn.disabled = true;
+  try {
+    const l = await saveAuto();
+    if (!l) return;
+    if (!l.email_to.length) throw new AppError("Add at least one recipient first.");
+    const r = await invoke({ action: "test_email", watchlist_id: l.id });
+    toast(`Test email sent to ${r.to.join(", ")} (${r.stories} stor${r.stories === 1 ? "y" : "ies"} from the last 7 days)`);
+  } finally {
+    btn.disabled = false;
+  }
+}, "send the test email"));
+
+$("#wl-send-now").addEventListener("click", guard(async () => {
+  const l = await saveAuto();
+  if (!l) return;
+  if (!l.email_to.length) throw new AppError("Add at least one recipient above first.");
+  const period = $("#wl-send-period").value;
+  const label = $("#wl-send-period").selectedOptions[0].textContent.toLowerCase();
+  if (!confirm(`Email "${l.name}" stories (${label}) to:\n\n${l.email_to.join("\n")}`)) return;
+  try {
+    const r = await invoke({ action: "send_email", watchlist_id: l.id, period });
+    l.last_email_at = new Date().toISOString();
+    renderAutoForm();
+    toast(`Email sent to ${r.to.length} recipient${r.to.length === 1 ? "" : "s"}: ${r.stories} stor${r.stories === 1 ? "y" : "ies"} ${r.period}`);
+  } catch (err) {
+    if (err.details?.response?.empty) { toast(err.message); return; } // nothing new: not an error
+    throw err;
+  }
+}, "send the watchlist email"));
+
 // Choose, create, rename, delete and run named watchlists.
+function chooseList(id) {
+  watch.listId = id;
+  localStorage.setItem("forecaster.watchlist", id);
+  renderListPickers();
+}
 $("#wl-select").addEventListener("change", guard(async (e) => {
-  watch.listId = e.target.value;
-  localStorage.setItem("forecaster.watchlist", watch.listId);
+  chooseList(e.target.value);
   await loadWatchlist();
 }, "open the watchlist"));
+$("#f-watchlist").addEventListener("change", guard(async (e) => {
+  chooseList(e.target.value);
+  await refreshDashboard();
+}, "filter by watchlist"));
+$("#wl-enabled").addEventListener("change", guard(async (e) => {
+  const l = currentList();
+  if (!l) return;
+  must(await sb.from("watchlists").update({ enabled: e.target.checked }).eq("id", l.id));
+  l.enabled = e.target.checked;
+  renderListPickers();
+  toast(l.enabled ? `"${l.name}" is active: scheduled runs collect it` : `"${l.name}" is paused: scheduled runs skip it`);
+}, "update the watchlist"));
 
 /** Name dialog for a new or renamed list. Resolves to {name, description, copy} or null if cancelled. */
 function listDialog({ title, name = "", description = "", allowCopy = false }) {
@@ -784,17 +1009,21 @@ $("#wl-run").addEventListener("click", guard(async () => {
 // ------------------------------------------------------------------ keywords
 async function loadKeywords() {
   const [topics] = await Promise.all([
-    sb.from("keywords").select("*, mentions(count)").eq("kind", "topic").order("term").then(must),
+    sb.from("keywords").select("*").eq("kind", "topic").order("term").then(must),
     reloadKeywordList(),
   ]);
-  $("#kw-list").innerHTML = topics.map((k) => `
+  // Company mentions that contain each keyword (mentions.matched).
+  const counts = await Promise.all(topics.map((k) =>
+    sb.from("mentions").select("id", { count: "exact", head: true }).contains("matched", [k.term])
+      .then(({ count, error }) => (error ? null : count))));
+  $("#kw-list").innerHTML = topics.map((k, i) => `
     <tr data-id="${k.id}">
       <td><b>${esc(k.term)}</b></td>
       <td><input class="kw-ex" value="${esc(k.exclude)}" placeholder="none" maxlength="1000" style="width:100%"></td>
-      <td class="num">${fmt.format(k.mentions?.[0]?.count ?? 0)}</td>
+      <td class="num">${counts[i] == null ? "–" : fmt.format(counts[i])}</td>
       <td><label class="switch"><input type="checkbox" class="kw-on" ${k.enabled ? "checked" : ""}><span></span></label></td>
-      <td><button class="btn kw-run">Run</button> <button class="btn danger kw-del">Delete</button></td>
-    </tr>`).join("") || `<tr><td colspan="5" class="empty">No keywords yet. Add your first one above.</td></tr>`;
+      <td><button class="btn danger kw-del">Delete</button></td>
+    </tr>`).join("") || `<tr><td colspan="5" class="empty">No keywords yet. Add one above: until then, runs collect nothing.</td></tr>`;
 }
 
 $("#kw-form").addEventListener("submit", guard(async (e) => {
@@ -826,8 +1055,6 @@ $("#kw-list").addEventListener("click", guard(async (e) => {
     if (!confirm(`Delete "${$("b", tr).textContent}" and all of its mentions?`)) return;
     must(await sb.from("keywords").delete().eq("id", tr.dataset.id));
     await loadKeywords();
-  } else if (e.target.classList.contains("kw-run")) {
-    await startRun(Number(tr.dataset.id));
   }
 }, "update the keyword"));
 
@@ -911,6 +1138,7 @@ async function loadSettings() {
   $("#schedule-fields").disabled = !isAdmin();
   fillSchedule(settings);
   loadSchedulerStatus().catch((err) => showError(err, "check the scheduler"));
+  loadEmailSettings().catch((err) => showError(err, "load the email settings"));
   $$(".admin-only").forEach((el) => (el.hidden = !isAdmin()));
   $(".admin-note").hidden = isAdmin();
   $("#member-list").innerHTML = members.map((m) => `
@@ -934,6 +1162,48 @@ $("#settings-form").addEventListener("submit", guard(async (e) => {
   setTimeout(() => ($("#settings-msg").textContent = ""), 2500);
   renderRunStatus();
 }, "save settings"));
+
+// ------------------------------------------------------------------ email (Microsoft 365)
+async function loadEmailSettings() {
+  const st = must(await sb.rpc("email_settings_status")) ?? {};
+  const f = $("#email-form").elements;
+  f.tenant_id.value = st.tenant_id ?? "";
+  f.client_id.value = st.client_id ?? "";
+  f.sender.value = st.sender ?? "";
+  f.client_secret.value = "";
+  f.client_secret.placeholder = st.has_secret ? "•••••••• saved (leave blank to keep)" : "Paste the client secret value";
+  $("#email-secret-note").textContent = st.has_secret && st.secret_updated_at
+    ? `Saved ${new Date(st.secret_updated_at).toLocaleDateString()}. Client secrets expire; paste a new one here when it does.` : "";
+  $("#email-fields").disabled = !isAdmin();
+  $(".admin-note-email").hidden = isAdmin();
+  // What the collect function will actually use (function secrets take precedence over these settings).
+  auto.email = await invoke({ action: "email_status" }).catch((err) => ({ error: err.message }));
+  renderEmailStatus();
+  const e = auto.email;
+  $("#email-state").innerHTML = e?.error ? `<span class="pill warn" title="${esc(e.error)}">Status unavailable</span>`
+    : e?.configured ? `<span class="pill ok">On · sends from ${esc(e.sender)}</span>`
+    : `<span class="pill warn">Not set up</span>`;
+}
+
+$("#email-form").addEventListener("submit", guard(async (e) => {
+  e.preventDefault();
+  const f = e.target.elements;
+  const tenant = f.tenant_id.value.trim(), client = f.client_id.value.trim(), sender = f.sender.value.trim().toLowerCase();
+  const guid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (tenant && !guid.test(tenant) && !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(tenant)) {
+    throw new AppError("The tenant ID is a GUID (Entra admin center > Overview > Tenant ID) or your domain, e.g. restack.com.");
+  }
+  if (client && !guid.test(client)) throw new AppError("The application (client) ID is a GUID from the app registration's Overview page.");
+  if (sender && !isEmail(sender)) throw new AppError("Enter the mailbox address emails are sent from, e.g. forecaster@restack.com.");
+  const res = await sb.rpc("save_email_settings", {
+    p_tenant_id: tenant, p_client_id: client, p_sender: sender, p_client_secret: f.client_secret.value.trim() || null,
+  });
+  if (res.error?.code === "23514") throw new AppError("One of the values isn't in the expected format. Check the IDs and the mailbox address.", res.error);
+  must(res);
+  $("#email-msg").textContent = "Saved.";
+  setTimeout(() => ($("#email-msg").textContent = ""), 2500);
+  await loadEmailSettings();
+}, "save the email settings"));
 
 // ------------------------------------------------------------------ schedule
 // Browser copy of supabase/functions/_shared/schedule.ts (nextRunAt). Keep the two in step.
@@ -1233,7 +1503,7 @@ function renderRuns() {
   $("#run-list").innerHTML = state.runs.map((r) => {
     const details = Object.entries(r.summary || {}).map(([k, v]) =>
       `${esc(k === "_run" ? "Run" : sourceLabel(k))}: ${v.new} new${v.deferred ? ` <span class="muted" title="Didn't fit in this run's time budget; these go first next run">(${v.deferred} deferred)</span>` : ""}${v.errors.length ? ` <span class="pill err" title="${esc(v.errors.join("\n"))}">${esc(v.errors[0])}${v.errors.length > 1 ? ` +${v.errors.length - 1}` : ""}</span>` : ""}`).join(" · ");
-    return `<tr><td title="${esc(r.started_at)}">${new Date(r.started_at).toLocaleString()}</td><td>${esc(r.trigger)}${r.watchlist_id ? `<div class="muted small">${esc(listName(r.watchlist_id))}</div>` : ""}</td>
+    return `<tr><td title="${esc(r.started_at)}">${new Date(r.started_at).toLocaleString()}</td><td>${esc(r.trigger)}${r.watchlist_id ? `<div class="muted small">${esc(listName(r.watchlist_id))}</div>` : ""}${r.email_status ? `<div class="muted small" title="Email">✉ ${esc(r.email_status)}</div>` : ""}</td>
       <td><span class="pill ${cls[r.status] ?? ""}">${esc(r.status)}</span></td>
       <td class="num">${fmt.format(r.new_mentions)}</td><td class="errs">${details}</td>
       <td><button class="link" data-run-logs="${r.id}">Logs</button></td></tr>`;
@@ -1320,7 +1590,9 @@ function renderRunStatus() {
   const running = last?.status === "running";
   const btn = $("#run-now");
   btn.disabled = running;
-  btn.textContent = running ? "Collecting…" : "Run now";
+  const l = currentList();
+  btn.textContent = running ? "Collecting…" : l ? "Run watchlist" : "Run now";
+  btn.title = l ? `Collect only the companies on "${l.name}"` : "Collect the companies on active watchlists (stories that also contain one of your keywords)";
   const nextAt = state.settings ? nextScheduledRun(state.settings, last ? new Date(last.started_at) : null) : null;
   const next = !nextAt ? "auto-run off" : nextAt <= new Date() ? "next run within 5 min" : `next ${formatWhen(nextAt)}`;
   $("#run-status").textContent = running ? "" :
@@ -1348,7 +1620,7 @@ async function startRun(keywordId, watchlistId) {
   toast(watchlistId ? `Collecting "${listName(watchlistId)}"…` : "Collection started…");
   await loadRuns();
 }
-$("#run-now").addEventListener("click", guard(() => startRun(), "start a collection run"));
+$("#run-now").addEventListener("click", guard(() => startRun(null, currentList()?.id), "start a collection run"));
 
 // ------------------------------------------------------------------ boot
 async function boot() {
@@ -1360,8 +1632,9 @@ async function boot() {
   ]);
   state.keywords = keywords;
   state.settings = settings;
+  await guard(loadWatchlists, "load watchlists")(); // the dashboard filter and Run now follow the chosen list
   fillFilterOptions();
-  await Promise.all([refreshDashboard(), loadRuns(), guard(loadWatchlists, "load watchlists")()]);
+  await Promise.all([refreshDashboard(), loadRuns()]);
   // Live run updates; the interval is a fallback in case the realtime socket drops.
   sb.channel("runs").on("postgres_changes", { event: "*", schema: "public", table: "runs" }, () => guard(loadRuns, "refresh run status")()).subscribe();
   sb.channel("logs").on("postgres_changes", { event: "INSERT", schema: "public", table: "logs" }, () => {

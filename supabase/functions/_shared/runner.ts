@@ -1,10 +1,11 @@
-// A collection run: every enabled collector x every enabled keyword, then filter, dedupe and store.
+// A collection run: every enabled collector x every company to collect, then filter, dedupe and store.
+// When the store supplies topic keywords, only results naming the company AND one of those keywords are kept.
 // Storage is behind the Store interface so the logic is testable without Supabase.
 import {
   BY_KEY, COLLECTORS, downloadFeed, type Collector, type Ctx, type Feed, type Item, matchFeed, missingConfig,
 } from "./collectors.ts";
 import { errorDetails, Logger } from "./log.ts";
-import { containsTerm, isExcluded, parseExcludes, sentiment } from "./text.ts";
+import { containsTerm, isExcluded, matchTopics, parseExcludes, sentiment } from "./text.ts";
 
 export interface Keyword {
   id: number;
@@ -29,6 +30,8 @@ export interface MentionRow {
   sentiment: number;
   sentiment_label: string;
   dedupe_key: string;
+  /** The topic keywords the result contains. */
+  matched?: string[];
 }
 
 export interface Store {
@@ -45,11 +48,16 @@ export interface Store {
   lastChecks?(): Promise<Map<string, number>>;
   /** Remember that these searches ran now, so the next run starts with the ones checked longest ago. */
   markChecked?(pairs: Array<{ keyword_id: number; source: string }>): Promise<void>;
+  /**
+   * Enabled topic keywords. When present, a result is kept only if it also contains one of them, and
+   * channels that support OR search for "company (keyword OR keyword …)". Absent: keep every match.
+   */
+  topics?(): Promise<Keyword[]>;
 }
 
 export type Summary = Record<string, { new: number; errors: string[]; deferred?: number }>;
 
-export function toRows(kw: Keyword, source: string, items: Item[], filterLocally: boolean): MentionRow[] {
+export function toRows(kw: Keyword, source: string, items: Item[], filterLocally: boolean, topics?: Keyword[]): MentionRow[] {
   const excludes = parseExcludes(kw.exclude);
   const seen = new Set<string>();
   const out: MentionRow[] = [];
@@ -58,6 +66,8 @@ export function toRows(kw: Keyword, source: string, items: Item[], filterLocally
     const text = `${it.title ?? ""} ${it.snippet ?? ""}`;
     if (filterLocally && !containsTerm(text, kw.term)) continue;
     if (isExcluded(text, excludes)) continue;
+    const matched = topics ? matchTopics(text, topics) : undefined;
+    if (matched && !matched.length) continue; // names the company but none of the keywords
     const key = it.dedupeKey ?? it.url;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -65,7 +75,7 @@ export function toRows(kw: Keyword, source: string, items: Item[], filterLocally
     out.push({
       keyword_id: kw.id, source, source_name: it.sourceName ?? "", title: it.title || it.url, url: it.url,
       snippet: it.snippet ?? "", author: it.author ?? "", published_at: it.publishedAt ?? null,
-      sentiment: s.score, sentiment_label: s.label, dedupe_key: key,
+      sentiment: s.score, sentiment_label: s.label, dedupe_key: key, ...(matched ? { matched } : {}),
     });
   }
   return out;
@@ -121,22 +131,29 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
   let status = "ok";
 
   try {
-    const [keywords, enabled] = await Promise.all([store.keywords(opts.keywordId, opts.watchlistId), store.enabledSources()]);
+    const [found, enabled, topics] = await Promise.all([
+      store.keywords(opts.keywordId, opts.watchlistId), store.enabledSources(), store.topics ? store.topics() : undefined,
+    ]);
+    // With topic filtering on but no keywords, every result would be dropped: don't search at all.
+    const keywords = topics && !topics.length ? [] : found;
+    const topicTerms = topics?.map((t) => t.term) ?? [];
     keywords.forEach((k) => keywordTerms.set(k.id, k.term));
     const active = COLLECTORS.filter((c) => enabled.has(c.key) && missingConfig(c, ctx.env).length === 0);
     const unconfigured = COLLECTORS.filter((c) => enabled.has(c.key) && missingConfig(c, ctx.env).length > 0);
-    log.info("run", `Run started: ${keywords.length} keyword(s), ${active.length} channel(s)`, {
-      keywords: keywords.map((k) => k.term), channels: active.map((c) => c.key),
+    log.info("run", `Run started: ${keywords.length} compan${keywords.length === 1 ? "y" : "ies"}${topics ? ` × ${topics.length} keyword(s)` : ""}, ${active.length} channel(s)`, {
+      keywords: keywords.map((k) => k.term), ...(topics ? { topics: topicTerms } : {}), channels: active.map((c) => c.key),
     });
     if (unconfigured.length) {
       log.info("run", "Skipping enabled channels that have no credentials", {
         channels: unconfigured.map((c) => ({ key: c.key, missing: missingConfig(c, ctx.env) })),
       });
     }
-    if (!keywords.length) log.warn("run", "No enabled keywords: nothing to collect");
+    if (topics && !topics.length) {
+      log.warn("run", "No active keywords on the Keywords tab: nothing to collect (company results are kept only when they contain a keyword)");
+    } else if (!keywords.length) log.warn("run", "No active companies to collect");
 
     const store_ = async (kw: Keyword, col: Collector, items: Item[], label = col.key) => {
-      const rows = toRows(kw, col.key, items, col.filterLocally ?? false);
+      const rows = toRows(kw, col.key, items, col.filterLocally ?? false, topics);
       try {
         const added = await store.insertMentions(rows);
         newRows.push(...added);
@@ -187,7 +204,7 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
             checked.push({ keyword_id: kw.id, source: col.key });
             let items: Item[];
             try {
-              items = await col.search(ctx, kw.term);
+              items = await col.search(ctx, kw.term, topicTerms);
             } catch (err) {
               record(col.key, 0, errMessage(err)); // one failing source must not stop the run
               log.warn(col.key, `Search failed for "${kw.term}": ${errMessage(err)}`, { keyword: kw.term, ...errorDetails(err) });
@@ -248,7 +265,7 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
     log.error("run", "Could not record run result", errorDetails(err));
   }
   await log.flush();
-  return { status, newMentions: newRows.length, summary };
+  return { status, newMentions: newRows.length, summary, rows: newRows };
 }
 
 /** Slack / Teams compatible {"text": …} message summarising new mentions. */

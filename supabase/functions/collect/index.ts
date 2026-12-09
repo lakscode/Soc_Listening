@@ -1,12 +1,16 @@
 // Edge Function "collect".
 //   POST {action: "run", keyword_id?, watchlist_id?}  start a collection run (signed-in member, or pg_cron with x-cron-secret)
 //   POST {action: "sources"}           channel catalogue with "configured" flags (signed-in member)
+//   POST {action: "email_status"}      is Microsoft 365 email set up? (signed-in member)
+//   POST {action: "test_email", watchlist_id}  send a [Test] digest of the list's last 7 days to its recipients
+//   POST {action: "send_email", watchlist_id, period: "since_last"|"1"|"7"|"30"}  email the list's stories now
 // Deployed with --no-verify-jwt because pg_cron authenticates with a shared secret instead of a JWT;
 // user requests are verified below.
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
 import { readBearer, safeEqual } from "../_shared/auth.ts";
 import { catalogue, type Ctx } from "../_shared/collectors.ts";
 import { isDue as scheduleDue, type Schedule } from "../_shared/schedule.ts";
+import { buildDigest, emailConfig, sendMail } from "../_shared/email.ts";
 import { errorDetails, type LogEntry, Logger } from "../_shared/log.ts";
 import { type MentionRow, runCollection, type Store } from "../_shared/runner.ts";
 
@@ -58,15 +62,12 @@ function supabaseStore(db: SupabaseClient): Store {
   };
   return {
     async keywords(keywordId, watchlistId) {
-      if (watchlistId) {
-        const rows = must(await db.from("keywords").select("id, term, exclude, watchlist_companies!inner(watchlist_id)")
-          .eq("enabled", true).eq("watchlist_companies.watchlist_id", watchlistId)) as
-          Array<{ id: number; term: string; exclude: string }>;
-        return rows.map(({ id, term, exclude }) => ({ id, term, exclude }));
-      }
-      let q = db.from("keywords").select("id, term, exclude").eq("enabled", true);
-      if (keywordId) q = q.eq("id", keywordId);
-      return must(await q);
+      // Topics plus companies on active watchlists, or one keyword, or one list (see collection_keywords()).
+      return must(await db.rpc("collection_keywords", { p_keyword_id: keywordId ?? null, p_watchlist_id: watchlistId ?? null })) as
+        Array<{ id: number; term: string; exclude: string }>;
+    },
+    async topics() {
+      return must(await db.from("keywords").select("id, term, exclude").eq("kind", "topic").eq("enabled", true));
     },
     async enabledSources() {
       return new Set(must(await db.from("sources").select("key").eq("enabled", true)).map((r) => r.key));
@@ -78,7 +79,7 @@ function supabaseStore(db: SupabaseClient): Store {
       if (!rows.length) return [];
       const r = await db.from("mentions")
         .upsert(rows, { onConflict: "keyword_id,dedupe_key", ignoreDuplicates: true })
-        .select("keyword_id, source, source_name, title, url, snippet, author, published_at, sentiment, sentiment_label, dedupe_key");
+        .select("keyword_id, source, source_name, title, url, snippet, author, published_at, sentiment, sentiment_label, dedupe_key, matched");
       return must(r) as MentionRow[];
     },
     async settings() {
@@ -120,15 +121,88 @@ function supabaseStore(db: SupabaseClient): Store {
 }
 
 /** For cron calls: is a run due under the schedule in app_settings? Also records that the scheduler checked in. */
-async function isDue(db: SupabaseClient): Promise<boolean> {
-  await db.from("app_settings").update({ last_cron_at: new Date().toISOString() }).eq("id", 1);
+/**
+ * For cron calls: which run is due? A watchlist whose own schedule is due (the one waiting longest first),
+ * otherwise the global schedule in app_settings. One run at a time, so other due lists go on later ticks.
+ * Also records that the scheduler checked in.
+ */
+async function dueJob(db: SupabaseClient): Promise<{ watchlistId: number | null; name: string } | null> {
+  const now = new Date();
+  await db.from("app_settings").update({ last_cron_at: now.toISOString() }).eq("id", 1);
+
+  const { data: lists } = await db.from("watchlists")
+    .select("id, name, schedule_mode, interval_minutes, daily_times, timezone").eq("enabled", true).neq("schedule_mode", "off");
+  const due: Array<{ id: number; name: string; last: number }> = [];
+  for (const l of lists ?? []) {
+    const { data: last } = await db.from("runs").select("started_at").eq("watchlist_id", l.id).eq("trigger", "cron")
+      .order("started_at", { ascending: false }).limit(1).maybeSingle();
+    const lastAt = last ? new Date(last.started_at) : null;
+    if (scheduleDue(l as Schedule, lastAt, now)) due.push({ id: l.id, name: l.name, last: lastAt?.getTime() ?? 0 });
+  }
+  due.sort((a, b) => a.last - b.last);
+  if (due.length) return { watchlistId: due[0].id, name: due[0].name };
+
   const { data: s } = await db.from("app_settings")
     .select("schedule_mode, interval_minutes, daily_times, timezone").eq("id", 1).single();
-  if (!s || s.schedule_mode === "off") return false;
-  const { count } = await db.from("keywords").select("id", { count: "exact", head: true }).eq("enabled", true);
-  if (!count) return false;
-  const { data: last } = await db.from("runs").select("started_at").order("started_at", { ascending: false }).limit(1).maybeSingle();
-  return scheduleDue(s as Schedule, last ? new Date(last.started_at) : null);
+  if (!s || s.schedule_mode === "off") return null;
+  const { data: last } = await db.from("runs").select("started_at").is("watchlist_id", null)
+    .order("started_at", { ascending: false }).limit(1).maybeSingle();
+  return scheduleDue(s as Schedule, last ? new Date(last.started_at) : null, now) ? { watchlistId: null, name: "" } : null;
+}
+
+/**
+ * Microsoft 365 settings: function secrets (M365_*) if set, otherwise what an admin saved in Settings > Email
+ * (app_settings columns, client secret in Vault).
+ */
+async function mailEnv(db: SupabaseClient, env: Record<string, string>): Promise<Record<string, string>> {
+  if (emailConfig(env).configured) return env;
+  const [{ data: s }, { data: secret }] = await Promise.all([
+    db.from("app_settings").select("m365_tenant_id, m365_client_id, m365_sender").eq("id", 1).maybeSingle(),
+    db.rpc("email_client_secret"),
+  ]);
+  return {
+    ...env,
+    M365_TENANT_ID: env.M365_TENANT_ID || s?.m365_tenant_id || "",
+    M365_CLIENT_ID: env.M365_CLIENT_ID || s?.m365_client_id || "",
+    M365_SENDER: env.M365_SENDER || s?.m365_sender || "",
+    M365_CLIENT_SECRET: env.M365_CLIENT_SECRET || (typeof secret === "string" ? secret : ""),
+  };
+}
+const NOT_SET_UP = "Email isn't set up yet: an admin can enter the Microsoft 365 details in Settings > Email.";
+
+/** After a watchlist run: email the new stories to the list's recipients and record the outcome on the run. */
+async function emailWatchlist(db: SupabaseClient, ctx: Ctx, log: Logger, runId: number, watchlistId: number, rows: MentionRow[]) {
+  let status = "";
+  try {
+    const { data: wl } = await db.from("watchlists").select("name, email_to").eq("id", watchlistId).maybeSingle();
+    const to: string[] = wl?.email_to ?? [];
+    if (!wl || !to.length) return;
+    if (!rows.length) {
+      status = "No new stories: no email sent";
+      return;
+    }
+    ctx = { ...ctx, env: await mailEnv(db, ctx.env) };
+    const cfg = emailConfig(ctx.env);
+    if (!cfg.configured) {
+      status = "Not sent: email isn't set up (Settings > Email)";
+      log.warn("email", `Digest for "${wl.name}" not sent: Microsoft 365 email isn't set up`, { missing: cfg.missing });
+      return;
+    }
+    const ids = [...new Set(rows.map((r) => r.keyword_id))];
+    const { data: kws } = await db.from("keywords").select("id, term").in("id", ids);
+    const companies = new Map<number, string>((kws ?? []).map((k) => [k.id, k.term]));
+    const digest = buildDigest({ listName: wl.name, rows, companies, appUrl: ctx.env.APP_URL });
+    await sendMail(ctx, to, digest);
+    status = `Sent to ${to.length} recipient${to.length === 1 ? "" : "s"}`;
+    await db.from("watchlists").update({ last_email_at: new Date().toISOString() }).eq("id", watchlistId);
+    log.info("email", `Digest for "${wl.name}" sent: ${rows.length} stor${rows.length === 1 ? "y" : "ies"}`, { to, subject: digest.subject });
+  } catch (err) {
+    status = `Failed: ${(err as Error)?.message ?? String(err)}`.slice(0, 300);
+    log.error("email", "Could not send the watchlist digest", errorDetails(err));
+  } finally {
+    if (status) await db.from("runs").update({ email_status: status }).eq("id", runId);
+    await log.flush();
+  }
 }
 
 /** Scheduled calls carry x-cron-secret: generated in Vault by the database (or the older CRON_SECRET env). */
@@ -187,12 +261,20 @@ async function handle(req: Request): Promise<Response> {
   }
 
   const env = Deno.env.toObject();
+  const ctx: Ctx = { fetch, env, userAgent: env.SOCLISTEN_USER_AGENT || "REstackForecaster/1.0 (keyword monitor)" };
   if (action === "sources") return json(catalogue(env));
+  if (action === "email_status") return json(emailConfig(await mailEnv(db, env)));
+  if (action === "test_email" && !isCron) return await sendListEmail(db, ctx, log, body, userEmail, true);
+  if (action === "send_email" && !isCron) return await sendListEmail(db, ctx, log, body, userEmail, false);
   if (action !== "run") return json({ error: `Unknown action "${action}"` }, 400);
 
-  if (isCron && !(await isDue(db))) {
-    log.debug("cron", "Scheduled check: no run due");
-    return json({ skipped: "not due" });
+  let job: { watchlistId: number | null; name: string } | null = null;
+  if (isCron) {
+    job = await dueJob(db);
+    if (!job) {
+      log.debug("cron", "Scheduled check: no run due");
+      return json({ skipped: "not due" });
+    }
   }
 
   // Runs abandoned by a function instance that hit its time limit.
@@ -201,14 +283,17 @@ async function handle(req: Request): Promise<Response> {
   for (const r of stale ?? []) log.warn("run", "Run marked interrupted: it never finished (time limit reached?)", { interrupted_run: r.id });
 
   const keywordId = Number.isInteger(body.keyword_id) ? body.keyword_id : null;
-  const watchlistId = !isCron && Number.isInteger(body.watchlist_id) ? body.watchlist_id : null;
+  const watchlistId = isCron ? job!.watchlistId : Number.isInteger(body.watchlist_id) ? body.watchlist_id : null;
   let watchlistName = "";
   if (watchlistId) {
     const { data: wl } = await db.from("watchlists").select("name").eq("id", watchlistId).maybeSingle();
     if (!wl) return json({ error: "That watchlist no longer exists. Reload the page." }, 404);
     watchlistName = wl.name;
     const companies = await supabaseStore(db).keywords(null, watchlistId);
-    if (!companies.length) return json({ error: `"${wl.name}" has no active companies to collect.` }, 400);
+    if (!companies.length) {
+      if (isCron) return json({ skipped: `"${wl.name}" has no active companies` });
+      return json({ error: `"${wl.name}" has no active companies to collect.` }, 400);
+    }
   }
   const { data: run, error } = await db.from("runs")
     .insert({ trigger: isCron ? "cron" : "manual", keyword_id: keywordId, watchlist_id: watchlistId })
@@ -223,9 +308,72 @@ async function handle(req: Request): Promise<Response> {
   log.withRun(run.id).info("run", `Run requested (${isCron ? "schedule" : `manual, by ${userEmail}`})${watchlistName ? ` for watchlist "${watchlistName}"` : ""}`, {
     keyword_id: keywordId, watchlist_id: watchlistId,
   });
-  const ctx: Ctx = { fetch, env, userAgent: env.SOCLISTEN_USER_AGENT || "REstackForecaster/1.0 (keyword monitor)" };
-  EdgeRuntime.waitUntil(runCollection(supabaseStore(db), ctx, { runId: run.id, keywordId, watchlistId, budgetMs: BUDGET_MS, log }));
+  EdgeRuntime.waitUntil((async () => {
+    const result = await runCollection(supabaseStore(db), ctx, { runId: run.id, keywordId, watchlistId, budgetMs: BUDGET_MS, log });
+    if (watchlistId && !keywordId) await emailWatchlist(db, ctx, log.withRun(run.id), run.id, watchlistId, result.rows);
+  })());
   return json({ started: true, run_id: run.id }, 202);
+}
+
+const PERIODS: Record<string, { days: number | null; label: string }> = {
+  since_last: { days: null, label: "since the last email" },
+  "1": { days: 1, label: "in the last 24 hours" },
+  "7": { days: 7, label: "in the last 7 days" },
+  "30": { days: 30, label: "in the last 30 days" },
+};
+
+/**
+ * Email the list's recipients a digest of its stories now. period: "since_last" (falls back to 7 days when
+ * the list has never emailed), "1", "7" or "30" days. test: prefix the subject with [Test] and don't move
+ * the list's "last email" time.
+ */
+async function sendListEmail(
+  db: SupabaseClient, ctx: Ctx, log: Logger, body: Record<string, unknown>, userEmail: string | undefined, test: boolean,
+): Promise<Response> {
+  const watchlistId = body.watchlist_id;
+  if (!Number.isInteger(watchlistId)) return json({ error: "Choose a watchlist first." }, 400);
+  const period = PERIODS[String(body.period ?? (test ? "7" : "since_last"))];
+  if (!period) return json({ error: "Unknown period" }, 400);
+  const { data: wl } = await db.from("watchlists").select("name, email_to, last_email_at").eq("id", watchlistId).maybeSingle();
+  if (!wl) return json({ error: "That watchlist no longer exists. Reload the page." }, 404);
+  if (!wl.email_to?.length) return json({ error: `Add at least one recipient to "${wl.name}" and save first.` }, 400);
+  ctx = { ...ctx, env: await mailEnv(db, ctx.env) };
+  if (!emailConfig(ctx.env).configured) return json({ error: NOT_SET_UP }, 400);
+
+  const since = period.days === null && wl.last_email_at
+    ? new Date(wl.last_email_at)
+    : new Date(Date.now() - (period.days ?? 7) * 86_400_000);
+  const label = period.days === null && !wl.last_email_at ? "in the last 7 days (no email sent before)" : period.label;
+  const { data: members } = await db.from("watchlist_companies").select("keyword_id").eq("watchlist_id", watchlistId);
+  const ids = (members ?? []).map((m) => m.keyword_id);
+  let rows: MentionRow[] = [];
+  if (ids.length) {
+    const { data, error } = await db.from("mentions")
+      .select("keyword_id, source, source_name, title, url, snippet, author, published_at, sentiment, sentiment_label, dedupe_key, matched")
+      .in("keyword_id", ids).gte("fetched_at", since.toISOString()).order("fetched_at", { ascending: false }).limit(200);
+    if (error) throw new Error(error.message);
+    rows = (data ?? []) as MentionRow[];
+  }
+  if (!rows.length && !test) {
+    return json({ error: `No new stories for "${wl.name}" ${label}, so nothing was sent.`, empty: true }, 409);
+  }
+  const { data: kws } = await db.from("keywords").select("id, term").in("id", [...new Set(rows.map((r) => r.keyword_id)), 0]);
+  const digest = buildDigest({
+    listName: wl.name, rows, companies: new Map((kws ?? []).map((k) => [k.id, k.term])), appUrl: ctx.env.APP_URL,
+  });
+  if (test) digest.subject = `[Test] ${digest.subject}`;
+  try {
+    await sendMail(ctx, wl.email_to, digest);
+  } catch (err) {
+    log.error("email", `${test ? "Test email" : "Email"} for "${wl.name}" failed`, errorDetails(err));
+    await log.flush();
+    return json({ error: (err as Error).message }, 502);
+  }
+  if (!test) await db.from("watchlists").update({ last_email_at: new Date().toISOString() }).eq("id", watchlistId);
+  log.info("email", `${test ? "Test email" : "Email"} for "${wl.name}" sent by ${userEmail ?? "a member"}: ${rows.length} stor${rows.length === 1 ? "y" : "ies"} ${label}`,
+    { to: wl.email_to, stories: rows.length, since: since.toISOString(), subject: digest.subject });
+  await log.flush();
+  return json({ sent: true, to: wl.email_to, stories: rows.length, period: label });
 }
 
 Deno.serve(async (req) => {

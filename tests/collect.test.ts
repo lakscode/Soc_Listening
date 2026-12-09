@@ -209,7 +209,7 @@ test("runCollection logs start, failures and finish, then flushes to the sink", 
 
   assert.ok(saved.length >= 3);
   assert.ok(saved.every((e) => e.run_id === 7));
-  assert.match(saved[0].message, /^Run started: 1 keyword\(s\), 2 channel\(s\)/);
+  assert.match(saved[0].message, /^Run started: 1 company, 2 channel\(s\)/);
   const feedWarn = saved.find((e) => e.source === "web" && e.level === "warn");
   assert.match(feedWarn!.message, /Could not download "Broken"/);
   assert.match(saved.at(-1)!.message, /^Run finished/);
@@ -316,4 +316,114 @@ test("a watchlist run asks the store for that list's companies only", async () =
   await runCollection(store, ctx, { runId: 20, watchlistId: 7 });
   assert.deepEqual(asked, [[undefined, 7]]);
   assert.deepEqual(searched.sort(), ["Redfin", "Zillow"]);
+});
+
+test("anyQuery puts the keywords in an OR group; matchTopics honours each keyword's exclusions", async () => {
+  const { anyQuery, matchTopics } = await import("../supabase/functions/_shared/text.ts");
+  assert.equal(anyQuery("Welltower", ["acquisition", "funding round"]), 'Welltower (acquisition OR "funding round")');
+  assert.equal(anyQuery("Digital Realty", ["IPO"], " | "), '"Digital Realty" (IPO)');
+  assert.equal(anyQuery("Prologis", []), "Prologis");
+  const topics = [{ term: "acquisition", exclude: "customer acquisition" }, { term: "merger" }];
+  assert.deepEqual(matchTopics("Prologis completes acquisition of warehouses", topics), ["acquisition"]);
+  assert.deepEqual(matchTopics("Prologis customer acquisition costs", topics), []);
+  assert.deepEqual(matchTopics("Prologis Q3 earnings", topics), []);
+  assert.deepEqual(matchTopics("Welltower Notches $6.2B in Acquisitions During 2Q", topics), ["acquisition"]); // plural
+  assert.deepEqual(matchTopics("Two mergers announced", topics), ["merger"]);
+  assert.deepEqual(matchTopics("Acquisitional strategy", topics), []); // not a plural
+});
+
+test("with topic keywords, only results naming the company and a keyword are kept, and searches carry the keywords", async () => {
+  const { store, mentions } = memoryStore(["google_news", "hackernews"]);
+  store.keywords = async () => [{ id: 5, term: "Welltower", exclude: "" }];
+  store.topics = async () => [{ id: 90, term: "acquisition", exclude: "" }, { id: 91, term: "merger", exclude: "" }];
+  const queries: string[] = [];
+  const ctx: Ctx = {
+    fetch: (async (input: string | URL | Request) => {
+      const u = new URL(String(input));
+      queries.push(u.searchParams.get("q") ?? u.searchParams.get("query") ?? "");
+      if (u.hostname === "news.google.com") {
+        return new Response(`<rss><channel>
+          <item><title>Welltower announces acquisition of senior housing portfolio</title><link>https://n.example/1</link></item>
+          <item><title>Welltower Q3 earnings beat estimates</title><link>https://n.example/2</link></item>
+        </channel></rss>`, { status: 200, headers: { "Content-Type": "application/rss+xml" } });
+      }
+      return new Response(JSON.stringify({ hits: [
+        { objectID: "7", title: "Welltower merger talk", created_at_i: 1765274400 },
+        { objectID: "8", title: "Welltower dividend", created_at_i: 1765274400 },
+      ] }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as typeof fetch,
+    env: {}, userAgent: "test",
+  };
+  const r = await runCollection(store, ctx, { runId: 30 });
+  assert.equal(r.newMentions, 2);
+  const kept = mentions.map((m) => `${m.title} [${m.matched?.join(",")}]`).sort();
+  assert.deepEqual(kept, [
+    "Welltower announces acquisition of senior housing portfolio [acquisition]",
+    "Welltower merger talk [merger]",
+  ]);
+  assert.ok(queries.includes("Welltower (acquisition OR merger)"), queries.join(" | ")); // Google News: OR query
+  assert.ok(queries.includes("Welltower"), queries.join(" | ")); // Hacker News: no OR support, filtered locally
+});
+
+test("with topic filtering on and no keywords, nothing is searched", async () => {
+  const { store } = memoryStore(["hackernews"]);
+  store.topics = async () => [];
+  let calls = 0;
+  const ctx: Ctx = { fetch: (async () => { calls++; return new Response("{}"); }) as typeof fetch, env: {}, userAgent: "test" };
+  const r = await runCollection(store, ctx, { runId: 31 });
+  assert.equal(calls, 0);
+  assert.equal(r.newMentions, 0);
+});
+
+// ---------------------------------------------------------------- watchlist email digest
+function row(id: number, title: string, matched: string[], extra: Partial<MentionRow> = {}): MentionRow {
+  return {
+    keyword_id: id, source: "google_news", source_name: "Reuters", title, url: `https://news.example/${encodeURIComponent(title)}`,
+    snippet: "", author: "", published_at: "2026-12-08T10:00:00Z", sentiment: 0, sentiment_label: "neutral",
+    dedupe_key: title, matched, ...extra,
+  };
+}
+
+test("digest: 2-3 line summary, subject, and every headline linked", async () => {
+  const { buildDigest, summaryLines } = await import("../supabase/functions/_shared/email.ts");
+  const companies = new Map([[1, "Welltower"], [2, "Prologis"]]);
+  const rows = [
+    row(1, "Welltower to acquire <senior> housing portfolio", ["acquisition"], { sentiment_label: "positive" }),
+    row(1, "Welltower merger talks", ["merger"]),
+    row(2, "Prologis completes acquisition", ["acquisition"], { source_name: "Bloomberg" }),
+  ];
+  const lines = summaryLines("US & Canada", rows, companies);
+  assert.ok(lines.length >= 2 && lines.length <= 3, lines.join("\n"));
+  assert.equal(lines[0], "3 new stories for US & Canada from 2 sources, covering 2 companies.");
+  assert.equal(lines[1], "Most covered: Welltower (2), Prologis (1). Top keywords: acquisition (2), merger (1).");
+  const d = buildDigest({ listName: "US & Canada", rows, companies, appUrl: "https://forecaster.example" });
+  assert.equal(d.subject, "US & Canada: 3 new stories (Welltower, Prologis)");
+  for (const r of rows) assert.ok(d.html.includes(`href="${r.url}"`), `link for ${r.title}`);
+  assert.ok(d.html.includes("&lt;senior&gt;"), "headlines are HTML-escaped");
+  assert.ok(d.text.includes("https://forecaster.example"));
+  assert.equal(buildDigest({ listName: "X", rows: [], companies }).subject, "X: no new stories");
+});
+
+test("sendMail gets an app token, then posts to Graph sendMail for the sender mailbox", async () => {
+  const { sendMail } = await import("../supabase/functions/_shared/email.ts");
+  const calls: Array<{ url: string; body: string }> = [];
+  const ctx: Ctx = {
+    env: { M365_TENANT_ID: "tenant-1", M365_CLIENT_ID: "client-1", M365_CLIENT_SECRET: "s3cret", M365_SENDER: "forecaster@restack.example" },
+    userAgent: "test",
+    fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, body: String(init?.body ?? "") });
+      if (url.includes("login.microsoftonline.com")) return new Response(JSON.stringify({ access_token: "tok", expires_in: 3600 }), { status: 200 });
+      return new Response(null, { status: 202 });
+    }) as typeof fetch,
+  };
+  await sendMail(ctx, ["a@restack.example", "b@restack.example"], { subject: "S", html: "<p>h</p>", text: "h" });
+  assert.equal(calls[0].url, "https://login.microsoftonline.com/tenant-1/oauth2/v2.0/token");
+  assert.match(calls[0].body, /grant_type=client_credentials/);
+  assert.equal(calls[1].url, "https://graph.microsoft.com/v1.0/users/forecaster%40restack.example/sendMail");
+  const msg = JSON.parse(calls[1].body).message;
+  assert.equal(msg.subject, "S");
+  assert.deepEqual(msg.toRecipients.map((r: { emailAddress: { address: string } }) => r.emailAddress.address), ["a@restack.example", "b@restack.example"]);
+
+  await assert.rejects(sendMail({ ...ctx, env: {} }, ["a@restack.example"], { subject: "S", html: "", text: "" }), /Email is not set up/);
 });

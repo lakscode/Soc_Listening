@@ -13,6 +13,7 @@
   <script src="config.js"></script>
 </head>
 <body>
+<div id="busy-bar" class="busy-bar" role="progressbar" aria-label="Working…"></div>
 
 <!-- Errors stay on screen until dismissed. -->
 <div id="error-banner" class="error-banner" role="alert" hidden>
@@ -75,6 +76,7 @@
   <section id="view-dashboard" class="view active">
     <div id="run-alert" class="run-alert" hidden></div>
     <div class="filters">
+      <select id="f-watchlist" class="wl-filter" title="Show mentions for one watchlist; Run now then collects only that list"><option value="all">All watchlists</option></select>
       <select id="f-keyword"><option value="">All keywords</option></select>
       <select id="f-source"><option value="">All sources</option></select>
       <select id="f-sentiment">
@@ -135,6 +137,7 @@
       <div class="wl-pick">
         <label for="wl-select" class="tile-label">Watchlist</label>
         <select id="wl-select"></select>
+        <label class="check" title="Active lists are collected by scheduled runs and by Run everything"><span class="switch"><input type="checkbox" id="wl-enabled"><span></span></span> <span id="wl-enabled-label">Active</span></label>
         <span id="wl-desc" class="muted small"></span>
       </div>
       <div class="actions">
@@ -143,6 +146,51 @@
         <button class="btn" id="wl-rename">Rename</button>
         <button class="btn danger" id="wl-delete">Delete</button>
       </div>
+    </div>
+
+    <div class="card" id="wl-auto" hidden>
+      <div class="card-head"><h3>Schedule &amp; email for <span id="wl-auto-name"></span></h3><span id="wl-email-status" class="small"></span></div>
+      <form id="wl-auto-form" class="stack-form">
+        <div class="seg" id="wl-sched-mode" role="radiogroup" aria-label="Schedule for this list">
+          <button type="button" data-mode="off">Off</button>
+          <button type="button" data-mode="interval">Repeat</button>
+          <button type="button" data-mode="daily">Daily at set times</button>
+        </div>
+        <label data-wl-mode="interval">Run every
+          <select name="interval_minutes">
+            <option value="30">30 minutes</option><option value="60">hour</option><option value="120">2 hours</option>
+            <option value="240">4 hours</option><option value="360">6 hours</option><option value="720">12 hours</option>
+            <option value="1440">24 hours</option>
+          </select>
+        </label>
+        <div data-wl-mode="daily" class="daily-box">
+          <label>Run at <input name="daily_times" placeholder="08:00, 17:30" maxlength="200" class="w-md"> <span class="muted">24-hour times, comma-separated</span></label>
+          <label>Time zone <select name="timezone" id="wl-tz"></select></label>
+        </div>
+        <label>Email new stories to
+          <input name="email_to" type="text" placeholder="name@restack.com, colleague@restack.com" maxlength="2000" autocomplete="off">
+        </label>
+        <p class="muted small">After each run of this list that finds new stories, recipients get one email: a 2-3 line summary, then each headline linked to the article. Runs that find nothing send no email.</p>
+        <p class="muted" id="wl-next"></p>
+        <div class="actions">
+          <button class="btn primary">Save schedule &amp; email</button>
+          <button type="button" class="btn" id="wl-test-email">Send test email</button>
+          <span id="wl-auto-msg" class="muted"></span>
+        </div>
+        <div class="send-now">
+          <b>Send email now</b>
+          <div class="actions">
+            <select id="wl-send-period" aria-label="Stories to include">
+              <option value="since_last">New since the last email</option>
+              <option value="1">Last 24 hours</option>
+              <option value="7">Last 7 days</option>
+              <option value="30">Last 30 days</option>
+            </select>
+            <button type="button" class="btn primary" id="wl-send-now">Send email now</button>
+          </div>
+          <span class="muted small" id="wl-last-email"></span>
+        </div>
+      </form>
     </div>
 
     <div class="filters">
@@ -158,7 +206,7 @@
     <div class="tiles">
       <div class="tile"><div class="tile-label">Companies tracked</div><div class="tile-value" id="w-t-count">–</div><div class="tile-sub" id="w-t-active"></div></div>
       <div class="tile"><div class="tile-label">Mentions</div><div class="tile-value" id="w-t-total">–</div><div class="tile-sub" id="w-t-change"></div></div>
-      <div class="tile"><div class="tile-label">Deal news</div><div class="tile-value" id="w-t-deals">–</div><div class="tile-sub">acquisition, funding &amp; IPO stories naming a company</div></div>
+      <div class="tile"><div class="tile-label">Top keyword</div><div class="tile-value small" id="w-t-deals">–</div><div class="tile-sub">most frequent keyword in these companies' stories</div></div>
       <div class="tile"><div class="tile-label">Most mentioned</div><div class="tile-value small" id="w-t-top">–</div></div>
     </div>
 
@@ -172,7 +220,7 @@
       <table class="tbl watch">
         <thead><tr>
           <th>Company</th><th>Category</th><th class="num">Mentions</th><th>Trend</th><th>Sentiment</th>
-          <th class="num">Deal news</th><th>Busiest channel</th><th>Last mention</th><th>Active</th><th></th>
+          <th>Keywords</th><th>Busiest channel</th><th>Last mention</th><th>Active</th><th></th>
         </tr></thead>
         <tbody id="w-list"></tbody>
       </table>
@@ -199,7 +247,7 @@
   <section id="view-keywords" class="view">
     <div class="card">
       <h3>Add keyword</h3>
-      <p class="muted">Use a word or an exact phrase (e.g. <i>REstack</i>, <i>property management software</i>). Exclusions are comma-separated terms; mentions containing any of them are dropped.</p>
+      <p class="muted">Keywords apply to every watchlist company: a story is collected only when it names a company <b>and</b> contains at least one active keyword (e.g. <i>acquisition</i>, <i>funding round</i>). Nothing else is collected. Exclusions are comma-separated terms; a keyword doesn't count in stories containing any of them.</p>
       <form id="kw-form" class="row-form">
         <input name="term" placeholder="Keyword or phrase" required minlength="2" maxlength="200">
         <input name="exclude" placeholder="Exclude terms (optional, comma-separated)" maxlength="1000">
@@ -207,9 +255,9 @@
       </form>
     </div>
     <div class="card">
-      <h3>Monitored topics</h3>
-      <p class="muted small">Companies are managed on the Watchlist tab.</p>
-      <table class="tbl"><thead><tr><th>Keyword</th><th>Excludes</th><th class="num">Mentions</th><th>Active</th><th></th></tr></thead>
+      <h3>Keywords</h3>
+      <p class="muted small">Companies are managed on the Watchlist tab. <i>Stories</i> counts company stories containing the keyword.</p>
+      <table class="tbl"><thead><tr><th>Keyword</th><th>Excludes</th><th class="num">Stories</th><th>Active</th><th></th></tr></thead>
         <tbody id="kw-list"></tbody></table>
     </div>
   </section>
@@ -278,6 +326,21 @@
           </div>
           <p class="muted" id="sched-next"></p>
           <div class="admin-only"><button class="btn primary">Save schedule</button> <span id="schedule-msg" class="muted"></span></div>
+        </fieldset>
+      </form>
+    </div>
+    <div class="card" id="email-card">
+      <div class="card-head"><h3>Email (Microsoft 365)</h3><span id="email-state"></span></div>
+      <p class="muted">Watchlist digests are sent from a restack.com mailbox through Microsoft 365. A Microsoft 365 admin registers an app once (Entra admin center &gt; App registrations, Microsoft Graph <b>Mail.Send</b> application permission with admin consent, and a client secret); then paste the details here. The client secret is stored encrypted and is never shown again.</p>
+      <p class="muted admin-note-email" hidden>Only admins can change email settings.</p>
+      <form id="email-form" class="stack-form" autocomplete="off">
+        <fieldset id="email-fields">
+          <label>Directory (tenant) ID <input name="tenant_id" placeholder="00000000-0000-0000-0000-000000000000 or restack.com" maxlength="100"></label>
+          <label>Application (client) ID <input name="client_id" placeholder="00000000-0000-0000-0000-000000000000" maxlength="36"></label>
+          <label>Client secret <input name="client_secret" type="password" maxlength="500" autocomplete="new-password">
+            <span class="muted small" id="email-secret-note"></span></label>
+          <label>Send from (mailbox) <input name="sender" type="email" placeholder="forecaster@restack.com" maxlength="200"></label>
+          <div class="admin-only actions"><button class="btn primary">Save email settings</button> <span id="email-msg" class="muted"></span></div>
         </fieldset>
       </form>
     </div>
